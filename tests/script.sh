@@ -40,7 +40,7 @@ cat > bad-order.ruyi <<'EOF'
 (fn f () i32 1)
 EOF
 if "$compiler" verify bad-order.ruyi 2>err; then exit 1; fi
-grep -q 'declaration after script expression' err
+grep -q 'declaration after expression' err
 cat > bad-start.ruyi <<'EOF'
 (fn start () i32 1)
 2
@@ -66,13 +66,13 @@ grep -q 'ruyi run' err
 
 # 命令行参数：唯一参数声明为 (slice string) 时接收宿主参数，argv[0] 是源或字节码路径。
 cat > args.ruyi <<'EOF'
-(module args (import std.io)
+(import std.io)
   (fn start ((args (slice string))) i32 (effects io.write)
     (let n usize (len args))
     (write_out (format "count={}\n" n))
     (write_out (format "argv0={}\n" (at args 0)))
     (if (> n 1) (let seen (result unit) (write_out (format "arg1={}\n" (at args 1)))))
-    (match (convert i32 n) (ok v v) (err e 99))))
+    (match (convert i32 n) (ok v v) (err e 99)))
 EOF
 status=0
 out=$("$compiler" run args.ruyi -- alpha beta) || status=$?
@@ -96,7 +96,7 @@ test "$status" -eq 3
 
 # 用户记录类型是结构别名，字段访问照常。
 cat > record.ruyi <<'EOF'
-(module records
+
   (type Point (record (x i32) (y i32)))
   (type Shape (enum Empty (At (record (x i32) (y i32))) (Tag i32)))
   (fn area ((s Shape)) i32
@@ -107,7 +107,7 @@ cat > record.ruyi <<'EOF'
   (fn start () i32
     (+ (area (Shape.Empty))
        (+ (area (Shape.At (record_of ((x i32 3) (y i32 4)))))
-          (area (Shape.Tag 5))))))
+          (area (Shape.Tag 5)))))
 EOF
 "$compiler" verify record.ruyi
 status=0
@@ -116,61 +116,61 @@ test "$status" -eq 12
 
 # 无载荷枚举可以用 = 比较；载荷枚举必须用 match。
 cat > eq.ruyi <<'EOF'
-(module eq
+
   (type Color (enum Red Green Blue))
   (fn start () i32
     (let a Color (Color.Red))
     (if (= a (Color.Red)) (return 3))
-    0))
+    0)
 EOF
 status=0
 "$compiler" run eq.ruyi || status=$?
 test "$status" -eq 3
 cat > payload-eq.ruyi <<'EOF'
-(module eq
+
   (type Shape (enum (Tag i32)))
   (fn start () i32
     (if (= (Shape.Tag 1) (Shape.Tag 1)) (return 1))
-    0))
+    0)
 EOF
 if "$compiler" verify payload-eq.ruyi 2>err; then exit 1; fi
 grep -q 'match' err
 
 # 枚举匹配必须覆盖所有变体。
 cat > missing.ruyi <<'EOF'
-(module missing
+
   (type Color (enum Red Green Blue))
   (fn name ((c Color)) i32
     (match c
       (Red 1)
       (Green 2)))
-  (fn start () i32 0))
+  (fn start () i32 0)
 EOF
 if "$compiler" verify missing.ruyi 2>err; then exit 1; fi
 grep -q 'missing variant Color.Blue' err
 
 # 重复的匹配臂同样报错。
 cat > duplicate.ruyi <<'EOF'
-(module duplicate
+
   (type Color (enum Red Green))
   (fn name ((c Color)) i32
     (match c
       (Red 1)
       (Red 2)
       (Green 3)))
-  (fn start () i32 0))
+  (fn start () i32 0)
 EOF
 if "$compiler" verify duplicate.ruyi 2>err; then exit 1; fi
 grep -q 'duplicate' err
 
 # bool 也走同一套模式匹配。
 cat > bool.ruyi <<'EOF'
-(module bools
+
   (fn flag ((b bool)) i32
     (match b
       (true 1)
       (false 2)))
-  (fn start () i32 (+ (flag true) (flag false))))
+  (fn start () i32 (+ (flag true) (flag false)))
 EOF
 status=0
 "$compiler" run bool.ruyi || status=$?
@@ -178,15 +178,33 @@ test "$status" -eq 3
 
 # 递归枚举：载荷类型可以引用枚举自身。
 cat > tree.ruyi <<'EOF'
-(module tree
+
   (type Tree (enum Leaf (Node (record (left Tree) (right Tree)))))
   (fn total ((t Tree)) i32
     (match t
       (Leaf 1)
       (Node n (+ (total (field n left)) (total (field n right))))))
   (fn start () i32
-    (total (Tree.Node (record_of ((left Tree (Tree.Leaf)) (right Tree (Tree.Node (record_of ((left Tree (Tree.Leaf)) (right Tree (Tree.Leaf))))))))))))
+    (total (Tree.Node (record_of ((left Tree (Tree.Leaf)) (right Tree (Tree.Node (record_of ((left Tree (Tree.Leaf)) (right Tree (Tree.Leaf)))))))))))
 EOF
 status=0
 "$compiler" run tree.ruyi || status=$?
 test "$status" -eq 3
+
+# 脚本支持前向声明，默认效果同样作用于声明。
+cat > forward-script.ruyi <<'RUYI'
+(effects io.write)
+(decl even ((n i32)) bool)
+(fn odd ((n i32)) bool (if (= n 0) false (even (- n 1))))
+(fn even ((n i32)) bool (if (= n 0) true (odd (- n 1))))
+(decl report () unit)
+(fn report () unit (match (write_out "ok\n") (ok u ()) (err e ())))
+(report)
+(if (even (int i32 6)) (return 0))
+(return 1)
+RUYI
+status=0
+"$compiler" run forward-script.ruyi >/dev/null || status=$?
+test "$status" -eq 0
+status=0
+"$compiler" run forward-script.ruyi 2>/dev/null | grep -q '^ok$'

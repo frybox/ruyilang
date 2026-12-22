@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 
 cat > tools.ruyi <<'EOF'
-(module tools
+
   (type EchoInput (record (text string) (times i32)))
   (fn echo ((input EchoInput)) (result string)
     (effects io.write)
@@ -23,7 +23,7 @@ cat > tools.ruyi <<'EOF'
       (let args Json (json_object "text" (json_of_string "hi") "times" (json_of_int (int i32 2))))
       (match (tool_call "echo" args)
         (ok j 7)
-        (err e (if (= e .Denied) 5 9))))))
+        (err e (if (= e .Denied) 5 9)))))
 EOF
 "$compiler" verify tools.ruyi
 
@@ -78,7 +78,7 @@ test "$status" -eq 7
 
 # 工具函数自身声明的 Effect 也受宿主策略约束，检查发生在 begin 审计之前。
 cat > tool_effect.ruyi <<'EOF'
-(module tooleffect
+
   (type In (record (x i32)))
   (fn f ((i In)) i32
     (effects io.write)
@@ -88,7 +88,7 @@ cat > tool_effect.ruyi <<'EOF'
     (effects tool.call)
     (match (tool_call "f" (json_object "x" (json_of_int (int i32 1))))
       (ok n 1)
-      (err e (if (= e .Denied) 8 9)))))
+      (err e (if (= e .Denied) 8 9))))
 EOF
 status=0
 "$compiler" run --allow-effect tool.call --allow-effect io.write tool_effect.ruyi >/dev/null || status=$?
@@ -100,7 +100,7 @@ grep -q '"tool":"f","phase":"begin".*"ok":false' tool-effect.jsonl
 
 # 未知工具和参数不匹配都走 Result 错误，不终止程序。
 cat > unknown.ruyi <<'EOF'
-(module unknown
+
   (type In (record (x i32)))
   (fn f ((i In)) i32 (field i x))
   (tool f "f")
@@ -108,14 +108,14 @@ cat > unknown.ruyi <<'EOF'
     (effects tool.call)
     (match (tool_call "missing" (json_null))
       (ok j 1)
-      (err e (if (= e .NotFound) 3 4)))))
+      (err e (if (= e .NotFound) 3 4))))
 EOF
 status=0
 "$compiler" run unknown.ruyi || status=$?
 test "$status" -eq 3
 
 cat > invalid.ruyi <<'EOF'
-(module invalid
+
   (type In (record (text string)))
   (fn f ((i In)) i32 (if (> (len (utf8_bytes (field i text))) 0) 1 0))
   (tool f "f")
@@ -124,7 +124,7 @@ cat > invalid.ruyi <<'EOF'
     (let bad Json (json_object "text" (json_of_int (int i32 1))))
     (match (tool_call "f" bad)
       (ok j 1)
-      (err e (if (= e .Invalid) 4 9)))))
+      (err e (if (= e .Invalid) 4 9))))
 EOF
 status=0
 "$compiler" run invalid.ruyi || status=$?
@@ -132,7 +132,7 @@ test "$status" -eq 4
 
 # 工具函数的 Result 错误按清单里的结果类型编码成 JSON。
 cat > returned.ruyi <<'EOF'
-(module returned
+
   (type In (record (x i32)))
   (fn f ((i In)) (result i32) (err .Io))
   (tool f "f")
@@ -140,7 +140,7 @@ cat > returned.ruyi <<'EOF'
     (effects tool.call)
     (match (tool_call "f" (json_object "x" (json_of_int (int i32 1))))
       (ok j 6)
-      (err e 9))))
+      (err e 9)))
 EOF
 status=0
 "$compiler" run returned.ruyi || status=$?
@@ -148,7 +148,7 @@ test "$status" -eq 6
 
 # 字节切片按 JSON 字符串编码，参数和结果都能往返。
 cat > bytes.ruyi <<'EOF'
-(module bytes
+
   (type In (record (data (slice u8))))
   (fn echo ((i In)) (slice u8) (field i data))
   (tool echo "bytes")
@@ -158,7 +158,7 @@ cat > bytes.ruyi <<'EOF'
       (ok out (match (json_as_string out)
         (ok s (if (= (len (utf8_bytes s)) 3) 4 0))
         (err e 9)))
-      (err e 9))))
+      (err e 9)))
 EOF
 "$compiler" tools bytes.ruyi | grep -q '"data":{"type":"string"}'
 status=0
@@ -188,7 +188,7 @@ grep -q '"tool":"echo","phase":"end"' quota.jsonl
 
 # 步数和截止时间保护宿主不被失控程序拖住。
 cat > loop.ruyi <<'EOF'
-(module loop (fn start () i32 (block (var i i32 0) (while true (set i (+ i 1))) 0)))
+(fn start () i32 (block (var i i32 0) (while true (set i (+ i 1))) 0))
 EOF
 if "$compiler" run --steps 100 loop.ruyi 2>err; then exit 1; fi
 grep -q 'StepLimit' err
@@ -198,17 +198,17 @@ grep -q 'Deadline' err
 # 工具声明只允许出现在根模块。
 mkdir -p pkg
 cat > pkg/lib.ruyi <<'EOF'
-(module lib
+
   (type In (record (x i32)))
   (fn f ((i In)) i32 (field i x))
-  (tool f "f"))
+  (tool f "f")
 EOF
 digest=$(sha256sum pkg/lib.ruyi | cut -d' ' -f1)
 cat > ruyi.pkg <<EOF
 (packages (root app (lib)) (pkg lib pkg/lib.ruyi $digest ()))
 EOF
 cat > uses-pkg.ruyi <<'EOF'
-(module app (import lib) (fn start () i32 0))
+(import lib) (fn start () i32 0)
 EOF
 if "$compiler" compile uses-pkg.ruyi 2>err; then exit 1; fi
 grep -q 'root module' err

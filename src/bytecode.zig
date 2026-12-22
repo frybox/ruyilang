@@ -10,7 +10,7 @@ const Allocator = std.mem.Allocator;
 pub const magic = "RUYI";
 pub const version: u16 = 3;
 pub const language_major: u8 = 0;
-pub const language_minor: u8 = 6;
+pub const language_minor: u8 = 7;
 pub const target_host: u8 = 0;
 pub const pointer_width: u8 = @sizeOf(usize);
 pub const header_size: usize = 42;
@@ -537,17 +537,25 @@ const Lower = struct {
         if (p[0].atom) |name| {
             if (Lower.lookup(f, name) == null) direct = l.findFunction(name);
         }
+        const implicit_recv = p[0].method_receiver;
+        const total_args: usize = (p.len - 1) + @as(usize, @intFromBool(implicit_recv != null));
         if (direct) |index| {
-            const base = try Lower.temp(f);
+            const base = try Lower.temps(f, @intCast(total_args));
+            var offset: u16 = 0;
+            if (implicit_recv) |recv| {
+                const slot = Lower.lookup(f, recv) orelse return error.InvalidBytecode;
+                _ = try l.emit(.load_local, 0, base, slot, 0, 0);
+                offset = 1;
+            }
             for (p[1..], 0..) |arg, i| {
                 const r = try l.scoped(f, arg);
-                _ = try l.emit(.move, 0, base + @as(u16, @intCast(i)), r, 0, 0);
+                _ = try l.emit(.move, 0, base + offset + @as(u16, @intCast(i)), r, 0, 0);
             }
-            _ = try l.emit(.invoke, 0, out, @intCast(index), base, @intCast(p.len - 1));
+            _ = try l.emit(.invoke, 0, out, @intCast(index), base, @intCast(total_args));
             return out;
         }
         const callee_reg = try l.scoped(f, p[0]);
-        const base = try Lower.temp(f);
+        const base = try Lower.temps(f, @intCast(p.len - 1));
         for (p[1..], 0..) |arg, i| {
             const r = try l.scoped(f, arg);
             _ = try l.emit(.move, 0, base + @as(u16, @intCast(i)), r, 0, 0);
@@ -565,6 +573,9 @@ const Lower = struct {
             } else if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false")) {
                 const idx = try l.constant(.atom, s);
                 _ = try l.emit(.load_const, @backingInt(TypeCode.boolean), r, idx, 0, 0);
+            } else if (n.opcode == 2) {
+                const function_index = l.findFunction(s) orelse return error.InvalidBytecode;
+                _ = try l.emit(.load_function, 0, r, @intCast(function_index), 0, 0);
             } else if ((s.len > 1 and s[0] == '.') or
                 (std.mem.indexOfScalar(u8, s, '.') != null and !std.ascii.isDigit(s[0]) and s[0] != '-'))
             {
@@ -1452,16 +1463,24 @@ pub fn manifest(program: Program) ?Text {
     return null;
 }
 
+fn moduleTreeForTest(a: Allocator, source: Text, diag: *Text) !Node {
+    const forms = try sexpr.parseSequence(a, "", source, diag);
+    const children = try a.alloc(Node, forms.len + 2);
+    children[0] = .{ .atom = "module", .children = &.{}, .offset = 0 };
+    children[1] = .{ .atom = "m", .children = &.{}, .offset = 0 };
+    for (forms, 2..) |form, i| children[i] = form;
+    return .{ .atom = null, .children = children, .offset = 0 };
+}
+
 test "bytecode stores per-function effect masks" {
     const source =
-        "(module effect_test " ++
         "(fn pure () i32 0) " ++
         "(fn writes () i32 (effects io.write) 0) " ++
-        "(fn calls_tool () i32 (effects tool.call) 0))";
+        "(fn calls_tool () i32 (effects tool.call) 0)";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag: Text = "";
-    const tree = try sexpr.parse(arena.allocator(), source, &diag);
+    const tree = try moduleTreeForTest(arena.allocator(), source, &diag);
     const blob = try compile(arena.allocator(), tree, &diag);
     const program = try load(arena.allocator(), blob, &diag);
     try std.testing.expectEqual(@as(usize, 3), program.effects.len);
@@ -1471,11 +1490,11 @@ test "bytecode stores per-function effect masks" {
 }
 
 test "bytecode loader rejects unknown effect bits and a short effect table" {
-    const source = "(module effect_bits (fn main () i32 (effects io.write) 0))";
+    const source = "(fn main () i32 (effects io.write) 0)";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag: Text = "";
-    const tree = try sexpr.parse(arena.allocator(), source, &diag);
+    const tree = try moduleTreeForTest(arena.allocator(), source, &diag);
     const blob = try compile(arena.allocator(), tree, &diag);
 
     // 按头部和常量区定位函数表之后的 Effect 表。
@@ -1555,13 +1574,12 @@ test "verifier rejects bad registers, jumps, and effects" {
 
 test "bytecode loader rejects mutations without panicking" {
     const source =
-        "(module fuzz " ++
         "(fn add ((x i32) (y i32)) i32 (+ x y)) " ++
-        "(fn start () i32 (add 1 2)))";
+        "(fn start () i32 (add 1 2))";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag: Text = "";
-    const tree = try sexpr.parse(arena.allocator(), source, &diag);
+    const tree = try moduleTreeForTest(arena.allocator(), source, &diag);
     const blob = try compile(arena.allocator(), tree, &diag);
 
     const mutated = try std.testing.allocator.dupe(u8, blob);

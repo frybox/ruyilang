@@ -13,6 +13,8 @@ pub const Node = struct {
     field_index: u16 = 0,
     /// 当前输入光标所在的洞，用于记录期望类型和作用域。
     focus: bool = false,
+    /// 类型方法调用的隐式接收者名；类型检查阶段写入，供降级使用。
+    method_receiver: ?[]const u8 = null,
 };
 
 const Frame = struct { offset: usize, children: std.ArrayList(Node) = .empty };
@@ -20,7 +22,7 @@ const Frame = struct { offset: usize, children: std.ArrayList(Node) = .empty };
 pub fn identifier(name: []const u8) bool {
     if (name.len == 0 or !(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
     for (name[1..]) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
-    const reserved = "module import fn slice bool let var set if block while for return true false int result ok err try match errtype Error includes effects IoReadCap read_byte write_out write_err host_args host_env stdin_cap clock_mono_ns clock_wall_ns random_u64 fs_read_text fs_read_bytes fs_write fs_append fs_remove fs_rename fs_list fs_cwd fs_exists fs_mkdir fs_stat and or not proc_run proc_run_with proc_spawn proc_read_out proc_read_err proc_write_in proc_wait proc_kill proc_close net_connect net_dns net_read net_write net_close net_listen net_accept NetConn NetListener ProcHandle StringBuilder Json i8 i16 i32 i64 u8 u16 u32 u64 usize string unit utf8_bytes convert f32 f64 float array array_of vec vec_new vec_of vec_push vec_set vec_pop vec_clear format text_join to_string sb_new sb_append sb_append_byte sb_build sb_len json_parse json_serialize json_type json_get json_index json_len json_as_string json_as_int json_as_float json_as_bool json_null json_of_string json_of_int json_of_float json_of_bool json_array json_object json_validate len at record record_of field";
+    const reserved = "module import decl fn slice bool let var set if block while for return true false int result ok err try match errtype Error includes effects IoReadCap read_byte write_out write_err host_args host_env stdin_cap clock_mono_ns clock_wall_ns random_u64 fs_read_text fs_read_bytes fs_write fs_append fs_remove fs_rename fs_list fs_cwd fs_exists fs_mkdir fs_stat and or not proc_run proc_run_with proc_spawn proc_read_out proc_read_err proc_write_in proc_wait proc_kill proc_close net_connect net_dns net_read net_write net_close net_listen net_accept NetConn NetListener ProcHandle StringBuilder Json i8 i16 i32 i64 u8 u16 u32 u64 usize string unit utf8_bytes convert f32 f64 float array array_of vec vec_new vec_of vec_push vec_set vec_pop vec_clear format text_join to_string sb_new sb_append sb_append_byte sb_build sb_len json_parse json_serialize json_type json_get json_index json_len json_as_string json_as_int json_as_float json_as_bool json_null json_of_string json_of_int json_of_float json_of_bool json_array json_object json_validate len at record record_of field";
     var words = std.mem.tokenizeScalar(u8, reserved, ' ');
     while (words.next()) |word| if (std.mem.eql(u8, name, word)) return false;
     return true;
@@ -36,7 +38,7 @@ pub fn parseFile(a: std.mem.Allocator, origin: []const u8, source: []const u8, d
     return roots[0];
 }
 
-/// 解析所有顶层形式。脚本源没有 (module ...) 外壳，顶层可以有多个形式。
+/// 解析所有顶层形式。源文件没有 module 外壳，顶层可以有多个形式。
 pub fn parseSequence(a: std.mem.Allocator, origin: []const u8, source: []const u8, diag: *[]const u8) ![]Node {
     return parseAll(a, origin, source, diag, false);
 }

@@ -2256,7 +2256,13 @@ fn runWithBudget(a: Allocator, program: Program, entry: Text, grant: ?ReadGrant,
 
 fn testTree(a: Allocator, source: Text) !Program {
     var diag: Text = "";
-    const tree = try @import("sexpr.zig").parse(a, source, &diag);
+    const sexpr = @import("sexpr.zig");
+    const forms = try sexpr.parseSequence(a, "", source, &diag);
+    const children = try a.alloc(sexpr.Node, forms.len + 2);
+    children[0] = .{ .atom = "module", .children = &.{}, .offset = 0 };
+    children[1] = .{ .atom = "m", .children = &.{}, .offset = 0 };
+    for (forms, 2..) |form, i| children[i] = form;
+    const tree: sexpr.Node = .{ .atom = null, .children = children, .offset = 0 };
     const blob = try bytecode.compile(a, tree, &diag);
     return bytecode.load(a, blob, &diag);
 }
@@ -2271,19 +2277,19 @@ fn testRun(source: Text) !i32 {
 
 test "for snapshots arrays; while scopes and returns unwind; if is lazy" {
     try std.testing.expectEqual(9, try testRun(
-        \\(module m (fn main () i32
+        \\(fn main () i32
         \\  (var xs (array 3 i32) (array_of i32 1 2 3)) (var total i32 0)
         \\  (for x xs (block (set xs (array_of i32 0 0 0)) (set total (+ total x))))
         \\  (while (> total 3) (block (let x i32 total) (set total (- x 1))))
         \\  (for x (array_of i32 4 5 6)
         \\    (while (= x (int i32 6)) (return (if true (+ total x) (/ 1 0)))))
-        \\  0))
+        \\  0)
     ));
 }
 
 test "function values, block values, match and if expressions compose" {
     try std.testing.expectEqual(25, try testRun(
-        \\(module m
+        \\
         \\  (fn add3 ((x i32)) i32 (+ x 3))
         \\  (fn apply ((f (fn (i32) i32)) (x i32)) i32 (f x))
         \\  (fn pick ((n i32)) i32 (block (let y i32 (* n 2)) (if (> y 10) (- y 1) (+ y 1))))
@@ -2292,25 +2298,25 @@ test "function values, block values, match and if expressions compose" {
         \\    (let a i32 (apply add3 4))
         \\    (let b i32 (pick 6))
         \\    (let c i32 (match (get true) (ok v v) (err e 0)))
-        \\    (+ a (+ b c))))
+        \\    (+ a (+ b c)))
     ));
 }
 
 test "try in a partially constructed aggregate exits its function from a loop" {
     try std.testing.expectEqual(17, try testRun(
-        \\(module m (fn f () (result i32)
+        \\(fn f () (result i32)
         \\  (for x (array_of i32 1 2) (block
         \\    (let vals (array 2 string) (array_of string "allocated" (try (err .Io))))
         \\    (return (ok 99))))
         \\  (return (ok 99)))
         \\ (fn main () i32 (match (f) (ok n n)
-        \\  (err e (if (= e .Io) 17 0)))))
+        \\  (err e (if (= e .Io) 17 0))))
     ));
 }
 
 test "named error values keep their owner type through try and comparison" {
     try std.testing.expectEqual(7, try testRun(
-        \\(module m
+        \\
         \\  (errtype IoError NotFound)
         \\  (errtype NetError Timeout)
         \\  (errtype AppError (includes IoError) (includes NetError) InvalidPath)
@@ -2319,47 +2325,47 @@ test "named error values keep their owner type through try and comparison" {
         \\  (fn main () i32
         \\    (match (fail)
         \\      (ok n n)
-        \\      (err e (if (= e IoError.NotFound) 7 0)))))
+        \\      (err e (if (= e IoError.NotFound) 7 0))))
     ));
 }
 
 test "built-in Error can be included and propagated as a direct member" {
     try std.testing.expectEqual(9, try testRun(
-        \\(module m
+        \\
         \\  (errtype AppError (includes Error) InvalidPath)
         \\  (fn io () (result i32 Error) (err .Io))
         \\  (fn load () (result i32 AppError) (let n i32 (try (io))) (ok n))
         \\  (fn main () i32
         \\    (match (load)
         \\      (ok n n)
-        \\      (err e (if (= e .Io) 9 0)))))
+        \\      (err e (if (= e .Io) 9 0))))
     ));
 }
 
 test "checked arithmetic, byte bounds, array bounds and recursion traps" {
-    try std.testing.expectError(error.IndexOutOfBounds, testRun("(module m (fn main () i32 (at (array_of i32) 0)))"));
-    try std.testing.expectError(error.IndexOutOfBounds, testRun("(module m (fn main () i32 (let x u8 (at (utf8_bytes \"abc\") 3)) 0))"));
-    try std.testing.expectError(error.IntegerOverflow, testRun("(module m (fn main () i32 (/ -2147483648 -1)))"));
-    try std.testing.expectError(error.IntegerOverflow, testRun("(module m (fn main () i32 (let x u64 (* 18446744073709551615 18446744073709551615)) 0))"));
-    try std.testing.expectError(error.DivisionByZero, testRun("(module m (fn main () i32 (% 1 0)))"));
-    try std.testing.expectError(error.RecursionLimit, testRun("(module m (fn main () i32 (let s string \"frame\") (main)))"));
-    try std.testing.expectEqual(2, try testRun("(module m (fn main () i32 (+ (% -2147483648 -1) (% -7 -3))))"));
+    try std.testing.expectError(error.IndexOutOfBounds, testRun("(fn main () i32 (at (array_of i32) 0))"));
+    try std.testing.expectError(error.IndexOutOfBounds, testRun("(fn main () i32 (let x u8 (at (utf8_bytes \"abc\") 3)) 0)"));
+    try std.testing.expectError(error.IntegerOverflow, testRun("(fn main () i32 (/ -2147483648 -1))"));
+    try std.testing.expectError(error.IntegerOverflow, testRun("(fn main () i32 (let x u64 (* 18446744073709551615 18446744073709551615)) 0)"));
+    try std.testing.expectError(error.DivisionByZero, testRun("(fn main () i32 (% 1 0))"));
+    try std.testing.expectError(error.RecursionLimit, testRun("(fn main () i32 (let s string \"frame\") (main))"));
+    try std.testing.expectEqual(2, try testRun("(fn main () i32 (+ (% -2147483648 -1) (% -7 -3)))"));
 }
 
 test "returned aggregate survives recursive frame cleanup; byte slices preserve escapes" {
     try std.testing.expectEqual(10, try testRun(
-        \\(module m (fn f ((n i32)) (record (text string))
+        \\(fn f ((n i32)) (record (text string))
         \\  (if (> n 0) (f (- n 1)) (record_of ((text string "é\n")))))
         \\ (fn main () i32 (let bytes (slice u8) (utf8_bytes (field (f 12) text)))
-        \\  (match (convert i32 (at bytes 2)) (ok x x) (err e 0))))
+        \\  (match (convert i32 (at bytes 2)) (ok x x) (err e 0)))
     ));
 }
 
 test "f32 arithmetic rounds each operation and floating zero division follows IEEE" {
     try std.testing.expectEqual(1, try testRun(
-        \\(module m (fn main () i32 (let x f32 (+ (float f32 16777216) (float f32 1)))
+        \\(fn main () i32 (let x f32 (+ (float f32 16777216) (float f32 1)))
         \\  (let inf f64 (/ (float f64 1) (float f64 0)))
-        \\  (if (= x (float f32 16777216)) (if (> inf (float f64 1)) 1 2) 3)))
+        \\  (if (= x (float f32 16777216)) (if (> inf (float f64 1)) 1 2) 3))
     ));
 }
 
@@ -2375,12 +2381,12 @@ test "read authority enters only through host binding and preserves read order" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m (fn digits ((x u8) (y u8)) u8 (+ (* x 10) y))
+        \\(fn digits ((x u8) (y u8)) u8 (+ (* x 10) y))
         \\ (fn get ((c IoReadCap)) (result u8) (effects io.read)
         \\  (ok (digits (try (read_byte c)) (try (read_byte c)))))
         \\ (fn main ((c IoReadCap)) i32 (effects io.read)
         \\  (match (get c) (ok x (match (read_byte c) (ok b 0)
-        \\    (err e (if (= e .Denied) (if (= x 12) 12 0) 0)))) (err e 0))))
+        \\    (err e (if (= e .Denied) (if (= x 12) 12 0) 0)))) (err e 0)))
     );
     var reader: Reader = .{};
     var diag: Text = "";
@@ -2418,7 +2424,7 @@ test "host output, arguments and environment are copied through explicit effects
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m
+        \\
         \\ (fn main () i32 (effects io.write env.read)
         \\  (let out1 (result unit) (write_out "out\n"))
         \\  (let out2 (result unit) (write_err "err\n"))
@@ -2429,7 +2435,7 @@ test "host output, arguments and environment are copied through explicit effects
         \\  (let out6 (result unit) (write_out ":"))
         \\  (match (host_env "APP")
         \\   (ok value (block (let out7 (result unit) (write_out value)) 5))
-        \\   (err e 0))))
+        \\   (err e 0)))
     );
     var mock: Mock = .{};
     const argv = [_][]const u8{ "script.ruyi", "alpha" };
@@ -2449,11 +2455,11 @@ test "host output, arguments and environment are copied through explicit effects
 
 test "host operations without a host return Denied instead of touching the process" {
     try std.testing.expectEqual(9, try testRun(
-        \\(module m
+        \\
         \\ (fn main () i32 (effects io.write)
         \\  (match (write_out "x")
         \\   (ok u 0)
-        \\   (err e (if (= e .Denied) 9 0)))))
+        \\   (err e (if (= e .Denied) 9 0))))
     ));
 }
 
@@ -2478,7 +2484,7 @@ test "stdin capability reads through the host grant" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m
+        \\
         \\ (fn main () i32 (effects io.read)
         \\  (let cap IoReadCap (stdin_cap))
         \\  (var n i32 0)
@@ -2487,7 +2493,7 @@ test "stdin capability reads through the host grant" {
         \\   (match (read_byte cap)
         \\    (ok b (set n (+ n 1)))
         \\    (err e (set more false))))
-        \\  n))
+        \\  n)
     );
     var reader: Reader = .{};
     var mock: struct {} = .{};
@@ -2528,7 +2534,7 @@ test "clock and random return host values and deny without a host" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m
+        \\
         \\ (fn main () i32 (effects clock.read random.read)
         \\  (match (clock_mono_ns)
         \\   (ok a (match (clock_wall_ns)
@@ -2536,7 +2542,7 @@ test "clock and random return host values and deny without a host" {
         \\     (ok r (if (= a 100) (if (= b 200) (if (= r 42) 7 0) 0) 0))
         \\     (err e 1)))
         \\    (err e 2)))
-        \\   (err e 3))))
+        \\   (err e 3)))
     );
     var mock: Mock = .{};
     const host = Host{
@@ -2556,11 +2562,11 @@ test "clock and random return host values and deny without a host" {
 
 test "clock without a host reports Denied" {
     try std.testing.expectEqual(9, try testRun(
-        \\(module m
+        \\
         \\ (fn main () i32 (effects clock.read)
         \\  (match (clock_mono_ns)
         \\   (ok t 0)
-        \\   (err e (if (= e .Denied) 9 0)))))
+        \\   (err e (if (= e .Denied) 9 0))))
     ));
 }
 
@@ -2629,7 +2635,7 @@ test "filesystem operations cross the host boundary" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m
+        \\
         \\ (fn main () i32 (effects file.read file.write io.write)
         \\  (let w (result unit) (fs_write "a.txt" "hello"))
         \\  (match w
@@ -2674,7 +2680,7 @@ test "filesystem operations cross the host boundary" {
         \\         (err e 2))))
         \\       (err e 7))))
         \\     (err e 8))))
-        \\   (err e 9))))
+        \\   (err e 9)))
     );
     var mock: MockFs = .{};
     const host = Host{
@@ -2698,11 +2704,11 @@ test "filesystem operations cross the host boundary" {
 
 test "filesystem errors keep their tags and deny without a host" {
     try std.testing.expectEqual(9, try testRun(
-        \\(module m
+        \\
         \\ (fn main () i32 (effects file.read)
         \\  (match (fs_read_text "a")
         \\   (ok x 0)
-        \\   (err e (if (= e .Denied) 9 0)))))
+        \\   (err e (if (= e .Denied) 9 0))))
     ));
     const Mock = struct {
         fn fs(_: *anyopaque, _: FsOp, _: []const u8, _: []const u8) FsResult {
@@ -2721,11 +2727,11 @@ test "filesystem errors keep their tags and deny without a host" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m
+        \\
         \\ (fn main () i32 (effects file.read)
         \\  (match (fs_read_text "missing")
         \\   (ok x 0)
-        \\   (err e (if (= e .NotFound) 5 0)))))
+        \\   (err e (if (= e .NotFound) 5 0))))
     );
     var mock: struct {} = .{};
     const host = Host{
@@ -2756,11 +2762,11 @@ test "missing environment variable reports Denied" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m
+        \\
         \\ (fn main () i32 (effects env.read)
         \\  (match (host_env "MISSING")
         \\   (ok value 0)
-        \\   (err e (if (= e .Denied) 4 0)))))
+        \\   (err e (if (= e .Denied) 4 0))))
     );
     var mock: Mock = .{};
     const host = Host{
@@ -2799,7 +2805,7 @@ test "tool calls convert typed arguments, enforce host decisions and report inva
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module tools
+        \\
         \\ (type In (record (x i32) (s string)))
         \\ (fn echo ((i In)) (result string) (ok (field i s)))
         \\ (tool echo "Echo string")
@@ -2813,7 +2819,7 @@ test "tool calls convert typed arguments, enforce host decisions and report inva
         \\ (fn bad () i32 (effects tool.call)
         \\  (match (tool_call "echo" (json_null))
         \\   (ok out 10)
-        \\   (err e (if (= e .Invalid) 11 12)))))
+        \\   (err e (if (= e .Invalid) 11 12))))
     );
     var mock: Mock = .{};
     const host = Host{
@@ -2847,11 +2853,11 @@ test "allocation failures unwind call arguments, scopes, and partially initializ
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m (fn wrap ((xs (array 2 string))) (result (record (item string)))
+        \\(fn wrap ((xs (array 2 string))) (result (record (item string)))
         \\ (ok (record_of ((item string (at xs 1))))))
         \\ (fn main () i32 (match (wrap (array_of string "abc" "é"))
         \\ (ok r (match (convert i32 (len (utf8_bytes (field r item)))) (ok x x) (err e 0)))
-        \\ (err e 0))))
+        \\ (err e 0)))
     );
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationTrial, .{program});
 }

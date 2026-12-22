@@ -74,6 +74,22 @@ pub const Verify = struct {
         return if (v.failure != null) .invalid else if (v.closed) .complete else .incomplete;
     }
 
+    /// 预置隐式模块根帧。源文件没有 module 外壳，根帧保存合成的模块头和声明序列。
+    fn ensureRoot(v: *Verify) !void {
+        if (v.frames.items.len != 0) return;
+        const a = v.ast_a.allocator();
+        const items = try a.alloc(Node, 2);
+        items[0] = .{ .atom = "module", .children = &.{}, .origin = v.path, .offset = 0 };
+        items[1] = .{ .atom = "input", .children = &.{}, .origin = v.path, .offset = 0 };
+        var root = Frame{ .start = 0 };
+        try root.children.appendSlice(v.ast_a.allocator(), items);
+        root.count = 2;
+        root.head = "module";
+        root.head_start = 0;
+        root.head_end = 0;
+        try v.frames.append(v.a, root);
+    }
+
     /// 当前 AST：模块未闭合时包含未完成列表和光标洞；切片在下次 feed 前有效。
     pub fn ast(v: *const Verify) ?Node {
         return v.view orelse v.root;
@@ -180,7 +196,7 @@ pub const Verify = struct {
     /// 补洞时至少要凑够的子节点数，包括列表头。未知形式返回 null。
     fn minArity(head: Text) ?usize {
         if (same(head, "module") or same(head, "import") or same(head, "errtype")) return 2;
-        if (same(head, "fn")) return 4;
+        if (same(head, "fn") or same(head, "decl")) return 4;
         if (same(head, "if")) return 3;
         if (same(head, "type")) return 3;
         if (same(head, "tool")) return 3;
@@ -255,13 +271,6 @@ pub const Verify = struct {
     /// 把已完成子节点挂到父帧，并做模块/声明层级的语法检查。
     fn pushChild(v: *Verify, start: usize, end: usize, node: Node) !void {
         const depth = v.frames.items.len;
-        if (depth == 0) {
-            v.closed = true;
-            v.root = node;
-            try v.check(.{ .end = end, .depth = 0, .function = null });
-            v.final_checked = true;
-            return;
-        }
         const f = &v.frames.items[depth - 1];
         if (f.count == 0 and node.atom != null) {
             f.head_start = start;
@@ -271,14 +280,9 @@ pub const Verify = struct {
         try f.children.append(v.ast_a.allocator(), node);
         f.count += 1;
         if (depth == 1) {
-            if (f.count == 1 and !v.tagged(f.*, "module")) return v.syntax(start, "expected module");
-            if (f.count == 2) {
-                if (node.atom == null or !sexpr.identifier(node.atom.?)) return v.syntax(start, "invalid module name");
-                v.module_name = .{ .start = start, .end = end };
-            }
             if (f.count > 2 and node.atom != null) return v.syntax(start, "expected declaration");
         }
-        if (depth == 2 and f.count == 1 and !(v.tagged(f.*, "fn") or v.tagged(f.*, "import") or v.tagged(f.*, "errtype") or v.tagged(f.*, "type") or v.tagged(f.*, "tool"))) return v.syntax(start, "expected fn, errtype, type, tool or import");
+        if (depth == 2 and f.count == 1 and !(v.tagged(f.*, "fn") or v.tagged(f.*, "decl") or v.tagged(f.*, "import") or v.tagged(f.*, "errtype") or v.tagged(f.*, "type") or v.tagged(f.*, "tool"))) return v.syntax(start, "expected fn, decl, errtype, type, tool or import");
         try v.mark(end);
     }
 
@@ -342,6 +346,7 @@ pub const Verify = struct {
         switch (b) {
             '(' => try v.frames.append(v.a, .{ .start = pos }),
             ')' => {
+                if (v.frames.items.len <= 1) return v.syntax(pos, "unmatched ')'");
                 var f = v.frames.pop() orelse return v.syntax(pos, "unmatched ')'");
                 const node = try v.closeNode(f);
                 // 关闭后帧不再持有子节点；缓冲区留在 AST arena 中复用。
@@ -349,7 +354,6 @@ pub const Verify = struct {
                 try v.pushChild(f.start, pos + 1, node);
             },
             else => {
-                if (v.frames.items.len == 0) return v.syntax(pos, "expected module");
                 v.token = pos;
                 v.mode = if (b == '"') .string else .atom;
             },
@@ -418,13 +422,11 @@ pub const Verify = struct {
         var arena = std.heap.ArenaAllocator.init(v.a);
         defer arena.deinit();
         const a = arena.allocator();
-        const root = if (v.closed) v.root orelse return v.syntax(v.source.items.len, "expected module") else try v.buildStrict(a, 0);
+        const root = if (v.closed) v.root orelse return v.syntax(v.source.items.len, "expected declaration") else try v.buildStrict(a, 0);
         var detail: Text = "";
         const resolved = packages.resolveParsed(a, v.path, root, &detail, false) catch |err| {
             if (!v.closed and cp.depth != 0 and err == error.InvalidPackage) {
-                const module = v.source.items[v.module_name.start..v.module_name.end];
-                const missing = try std.fmt.allocPrint(a, "module '{s}' did not import '", .{module});
-                if (std.mem.startsWith(u8, detail, missing)) {
+                if (std.mem.indexOf(u8, detail, "did not import '") != null) {
                     v.deferred_import = true;
                     return;
                 }
@@ -440,15 +442,35 @@ pub const Verify = struct {
         } else if (cp.function) |open| {
             // 检查点仍允许后置错误类型；只重查正在输入的函数体。
             _ = compiler.validateIncremental(a, resolved, &detail, null, open) catch |err| {
+                if (deferredImportDetail(detail)) {
+                    v.deferred_import = true;
+                    return;
+                }
                 return v.reject(err, detail);
             };
         } else {
             // 模块层检查点可能刚闭合一个函数，需要覆盖所有函数体。
             _ = compiler.validatePartial(a, resolved, &detail, null, null) catch |err| {
+                if (deferredImportDetail(detail)) {
+                    v.deferred_import = true;
+                    return;
+                }
                 return v.reject(err, detail);
             };
         }
         v.checked_bytes = cp.end;
+    }
+
+    fn deferredImportDetail(detail: Text) bool {
+        const marker = "unknown function or value '";
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, detail, from, marker)) |at| {
+            const start = at + marker.len;
+            const end = std.mem.indexOfScalarPos(u8, detail, start, '\'') orelse return false;
+            if (std.mem.indexOfScalar(u8, detail[start..end], '.') != null) return true;
+            from = end + 1;
+        }
+        return false;
     }
 
     /// 在已提交帧上重建带洞视图和语义快照。部分语义失败只清空快照，不拒绝输入。
@@ -459,11 +481,10 @@ pub const Verify = struct {
         v.snapshot_ready = false;
         v.snapshot_error = false;
         if (v.failure != null) return;
+        try v.ensureRoot();
         const a = v.sem_a.allocator();
         const root = if (v.closed)
             v.root orelse return
-        else if (v.frames.items.len == 0)
-            return
         else
             (try v.buildView(a, 0)).node;
         var detail: Text = "";
@@ -490,6 +511,7 @@ pub const Verify = struct {
         diag.* = "";
         errdefer diag.* = v.detail;
         if (v.failure) |err| return err;
+        try v.ensureRoot();
         const pos = v.source.items.len;
         try v.source.appendSlice(v.a, chunk);
         for (chunk, pos..) |b, i| try v.scan(i, b);
@@ -517,6 +539,7 @@ pub const Verify = struct {
     /// incomplete 表示尚未到达完整模块，接受的 token 仍可能有待检查的语义。
     pub fn candidate(v: *Verify, chunks: []const Text, mode: CandidateMode) !Candidate {
         if (v.failure) |err| return err;
+        try v.ensureRoot();
         try v.saveFrames();
         const saved = v.*;
         var commit = false;
@@ -561,8 +584,23 @@ pub const Verify = struct {
         diag.* = "";
         errdefer diag.* = v.detail;
         if (v.failure) |err| return err;
-        if (!v.closed) return v.syntax(v.source.items.len, "incomplete module");
-        if (!v.final_checked) try v.check(.{ .end = v.source.items.len, .depth = 0, .function = null });
+        try v.ensureRoot();
+        if (v.closed) {
+            if (!v.final_checked) try v.check(.{ .end = v.source.items.len, .depth = 1, .function = null });
+            return;
+        }
+        if (v.mode == .string or v.mode == .escape) return v.syntax(v.source.items.len, "unterminated string");
+        if (v.mode == .atom) {
+            try v.child(v.token, v.source.items.len);
+            v.mode = .between;
+        }
+        if (v.frames.items.len != 1) return v.syntax(v.source.items.len, "incomplete declaration");
+        if (v.frames.items[0].count <= 2) return v.syntax(v.source.items.len, "expected declaration");
+        const root_frame = v.frames.items[0];
+        v.root = try v.closeNode(root_frame);
+        v.closed = true;
+        try v.check(.{ .end = v.source.items.len, .depth = 1, .function = null });
+        v.final_checked = true;
     }
 
     pub const CompletionKind = enum { local, function, error_tag, type_name, form, constant, field };
@@ -608,7 +646,7 @@ pub const Verify = struct {
                 }
             },
             .declaration => {
-                for ([_][]const u8{ "fn", "errtype", "type", "tool", "import" }) |text| try add(a, &items, text, .form, "", prefix);
+                for ([_][]const u8{ "fn", "decl", "errtype", "type", "tool", "import" }) |text| try add(a, &items, text, .form, "", prefix);
             },
             .type_form => {
                 for ([_][]const u8{ "record", "enum" }) |text| try add(a, &items, text, .form, "", prefix);
@@ -679,6 +717,12 @@ pub const Verify = struct {
             if (f.count == 2) return "params";
             if (f.count == 3) return "type";
             return "expression";
+        }
+        if (same(head, "decl")) {
+            if (f.count == 1) return "name";
+            if (f.count == 2) return "params";
+            if (f.count == 3) return "type";
+            return "suffix";
         }
         if (same(head, "errtype")) return if (f.count == 1) "name" else "tag-decl";
         if (same(head, "type")) {
@@ -813,13 +857,13 @@ fn addOwned(a: Allocator, items: *std.ArrayList(Verify.Completion), text: Text, 
 
 test "feed rejects completed mistyped expressions and bindings before EOF" {
     const cases = [_]struct { Text, Text }{
-        .{ "(module app (fn f () i32 (let x bool (int i32 1)", "expected bool, got i32" },
-        .{ "(module app (fn f () i32 (let x bool 42)", "integer" },
-        .{ "(module app (fn f () i32 (return false ", "expected i32, got bool" },
-        .{ "(module app (fn f () i32 (let x i32 1) (set x 2)", "immutable" },
-        .{ "(module app (fn f () i32 (if true (return false))", "expected i32, got bool" },
-        .{ "(module app (fn f () i32 1) (fn g () i32 (let x bool (f)", "expected bool, got i32" },
-        .{ "(module app (fn f () i32)", "function body has type unit" },
+        .{ "(fn f () i32 (let x bool (int i32 1)", "expected bool, got i32" },
+        .{ "(fn f () i32 (let x bool 42)", "integer" },
+        .{ "(fn f () i32 (return false ", "expected i32, got bool" },
+        .{ "(fn f () i32 (let x i32 1) (set x 2)", "immutable" },
+        .{ "(fn f () i32 (if true (return false))", "expected i32, got bool" },
+        .{ "(fn f () i32 1) (fn g () i32 (let x bool (f)", "expected bool, got i32" },
+        .{ "(fn f () i32)", "function body has type unit" },
     };
     for (cases) |case| {
         var v = Verify.init(std.testing.allocator, "input.ruyi");
@@ -836,41 +880,41 @@ test "candidate batches restore closed frames and preserve only committed input"
     var v = Verify.init(std.testing.allocator, "app.ruyi");
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn start () i32 (let price i32 101) (if (>= pr", &diag);
+    try v.feed("(fn start () i32 (let price i32 101) (if (>= pr", &diag);
     const initial = v.feedback();
 
     const rejected = try v.candidate(&.{ "ice ", "true) 1 0)))" }, .commit);
     try std.testing.expectEqual(@as(usize, 1), rejected.accepted_tokens);
     try std.testing.expectEqual(initial, v.feedback());
 
-    const valid = &.{ "ice ", "100) 1 0)", "))" };
+    const valid = &.{ "ice ", "100) 1 0)", ")" };
     const probed = try v.candidate(valid, .probe);
     try std.testing.expectEqual(@as(usize, 3), probed.accepted_tokens);
-    try std.testing.expectEqual(Status.complete, probed.feedback.status);
+    try std.testing.expectEqual(Status.incomplete, probed.feedback.status);
     try std.testing.expectEqual(initial, v.feedback());
 
-    const trailing = try v.candidate(&.{ "ice ", "100) 1 0))))(" }, .probe);
+    const trailing = try v.candidate(&.{ "ice ", "100) 1 0)))" }, .probe);
     try std.testing.expectEqual(@as(usize, 1), trailing.accepted_tokens);
     try std.testing.expectEqual(initial, v.feedback());
 
     const committed = try v.candidate(valid, .commit);
     try std.testing.expectEqual(probed, committed);
     try v.finish(&diag);
-    try std.testing.expectEqual(committed.feedback, v.feedback());
+    try std.testing.expectEqual(Status.complete, v.feedback().status);
 }
 
 test "candidate rollback restores partial UTF-8 sequences and string escapes" {
     var v = Verify.init(std.testing.allocator, "app.ruyi");
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn text () string (return \"\xf0\x9f", &diag);
+    try v.feed("(fn text () string (return \"\xf0\x9f", &diag);
 
     const utf8_rejected = try v.candidate(&.{"\x99\""}, .commit);
     try std.testing.expectEqual(@as(usize, 0), utf8_rejected.accepted_tokens);
     const escape_rejected = try v.candidate(&.{ "\x99\x82\\", "q" }, .probe);
     try std.testing.expectEqual(@as(usize, 1), escape_rejected.accepted_tokens);
 
-    const accepted = try v.candidate(&.{ "\x99", "\x82\\", "n\")))" }, .commit);
+    const accepted = try v.candidate(&.{ "\x99", "\x82\\", "n\"))" }, .commit);
     try std.testing.expectEqual(@as(usize, 3), accepted.accepted_tokens);
     try v.finish(&diag);
 }
@@ -879,7 +923,7 @@ test "candidate feedback only forces closure of a checked fixed-arity statement"
     var v = Verify.init(std.testing.allocator, "app.ruyi");
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn start () i32 (var price i32 10", &diag);
+    try v.feed("(fn start () i32 (var price i32 10", &diag);
     try std.testing.expectEqualStrings("", v.feedback().required_suffix);
 
     const delimited = try v.candidate(&.{"0 "}, .commit);
@@ -889,27 +933,31 @@ test "candidate feedback only forces closure of a checked fixed-arity statement"
     try std.testing.expectEqualStrings("", loop.feedback.required_suffix);
     try std.testing.expectEqualStrings(")", v.feedback().required_suffix);
 
-    const complete = try v.candidate(&.{ ")", " price))" }, .commit);
-    try std.testing.expectEqual(Status.complete, complete.feedback.status);
+    const complete = try v.candidate(&.{ ")", " price)" }, .commit);
+    try std.testing.expectEqual(Status.incomplete, complete.feedback.status);
     try std.testing.expectEqualStrings("", complete.feedback.required_suffix);
     try v.finish(&diag);
+    try std.testing.expectEqual(Status.complete, v.status());
 }
 
 test "all byte boundaries preserve lexical and semantic continuations including late imports" {
-    const source = "(module app (fn f () i32 (let s string \"🙂(\\\"\\\\\\t)\") (std.math.square_i32 4)) (import std.math))";
+    const source = "(fn f () i32 (let s string \"🙂(\\\"\\\\\\t)\") (std.math.square_i32 4)) (import std.math)";
     for (0..source.len + 1) |i| {
         var v = Verify.init(std.testing.allocator, "input.ruyi");
         defer v.deinit();
         var diag: Text = "";
         try v.feed(source[0..i], &diag);
-        try std.testing.expectEqual(if (i == source.len) Status.complete else Status.incomplete, v.status());
+        try std.testing.expectEqual(Status.incomplete, v.status());
         try v.feed(source[i..], &diag);
         try v.finish(&diag);
+        try std.testing.expectEqual(Status.complete, v.status());
     }
     var v = Verify.init(std.testing.allocator, "input.ruyi");
     defer v.deinit();
     var diag: Text = "";
     for (0..source.len) |i| try v.feed(source[i..][0..1], &diag);
+    try std.testing.expectEqual(Status.incomplete, v.status());
+    try v.finish(&diag);
     try std.testing.expectEqual(Status.complete, v.status());
     try std.testing.expectEqual(source.len, v.feedback().checked_bytes);
 }
@@ -920,24 +968,24 @@ test "malformed lexical prefixes fail when the first impossible byte arrives" {
         var v = Verify.init(std.testing.allocator, "s.ruyi");
         defer v.deinit();
         var diag: Text = "";
-        try v.feed("(module app (fn f () string \"", &diag);
+        try v.feed("(fn f () string \"", &diag);
         try v.feed(bad[0 .. bad.len - 1], &diag);
         try std.testing.expectError(error.InvalidSyntax, v.feed(bad[bad.len - 1 ..], &diag));
     }
 }
 
-test "finish rejects incomplete input and a closed module rejects trailing input" {
+test "finish rejects incomplete input and completed input rejects trailing tokens" {
     var diag: Text = "";
     var v = Verify.init(std.testing.allocator, "s.ruyi");
     defer v.deinit();
-    try v.feed("(module app (fn f () string \"a\\", &diag);
+    try v.feed("(fn f () string \"a\\", &diag);
     try std.testing.expect(v.feedback().in_string);
     try std.testing.expectError(error.InvalidSyntax, v.finish(&diag));
     var closed = Verify.init(std.testing.allocator, "s.ruyi");
     defer closed.deinit();
-    try closed.feed("(module app)", &diag);
-    try closed.feed(" \n", &diag);
-    try std.testing.expectError(error.InvalidSyntax, closed.feed("(", &diag));
+    try closed.feed("(fn f () i32 0)", &diag);
+    try closed.finish(&diag);
+    try std.testing.expectError(error.InvalidSyntax, closed.feed(" (", &diag));
 }
 
 test "origin path locates pinned imports declared after use" {
@@ -948,7 +996,7 @@ test "origin path locates pinned imports declared after use" {
     defer a.free(dir);
     const path = try std.fs.path.join(a, &.{ dir, "root.ruyi" });
     defer a.free(path);
-    const lib = "(module lib (fn answer () i32 (return 42)))";
+    const lib = "(fn answer () i32 (return 42))";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(lib, &digest, .{});
     const manifest = try std.fmt.allocPrint(a, "(packages (root app (lib)) (pkg lib lib.ruyi {s} ()))", .{std.fmt.bytesToHex(digest, .lower)});
@@ -958,7 +1006,7 @@ test "origin path locates pinned imports declared after use" {
     var v = Verify.init(a, path);
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn run () i32 (lib.answer))", &diag);
+    try v.feed("(fn run () i32 (lib.answer))", &diag);
     try std.testing.expect(v.feedback().deferred_import);
     const deferred = v.feedback();
     const trial = try v.candidate(&.{" (import lib)"}, .probe);
@@ -967,7 +1015,6 @@ test "origin path locates pinned imports declared after use" {
     try std.testing.expectEqual(deferred, v.feedback());
     try v.feed(" (import lib)", &diag);
     try std.testing.expect(!v.feedback().deferred_import);
-    try v.feed(")", &diag);
     try v.finish(&diag);
 }
 
@@ -975,7 +1022,7 @@ test "retained AST and semantic snapshot expose types at the cursor" {
     var v = Verify.init(std.testing.allocator, "app.ruyi");
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn start () i32 (let x i32 1) (let y i32 ", &diag);
+    try v.feed("(fn start () i32 (let x i32 1) (let y i32 ", &diag);
 
     const root = v.ast() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("module", root.children[0].atom.?);
@@ -1000,7 +1047,7 @@ test "completion follows syntactic type and error tag positions" {
     var v = Verify.init(std.testing.allocator, "app.ruyi");
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (errtype AppError NotFound Denied) (fn start () (result i32 AppError) (err ", &diag);
+    try v.feed("(errtype AppError NotFound Denied) (fn start () (result i32 AppError) (err ", &diag);
     const tags = try v.completions(std.testing.allocator);
     defer tags.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("tag", tags.focus_kind);
@@ -1011,7 +1058,7 @@ test "completion follows syntactic type and error tag positions" {
 
     var types = Verify.init(std.testing.allocator, "app.ruyi");
     defer types.deinit();
-    try types.feed("(module app (errtype AppError NotFound) (fn start () i32 (let x ", &diag);
+    try types.feed("(errtype AppError NotFound) (fn start () i32 (let x ", &diag);
     const type_items = try types.completions(std.testing.allocator);
     defer type_items.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("type", type_items.focus_kind);
@@ -1024,7 +1071,7 @@ test "effect completions cover the full host surface" {
     var v = Verify.init(std.testing.allocator, "app.ruyi");
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn start () i32 (effects ", &diag);
+    try v.feed("(fn start () i32 (effects ", &diag);
     const items = try v.completions(std.testing.allocator);
     defer items.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("effect", items.focus_kind);
@@ -1035,11 +1082,11 @@ test "forward error types stay unresolved until the declaration arrives" {
     var v = Verify.init(std.testing.allocator, "app.ruyi");
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn f () (result i32 AppError) (err .NotFound))", &diag);
+    try v.feed("(fn f () (result i32 AppError) (err .NotFound))", &diag);
     try std.testing.expect(v.semantic().unresolved);
     try std.testing.expect(findErrorForTest(&v, "AppError") == null);
 
-    try v.feed(" (errtype AppError NotFound))", &diag);
+    try v.feed(" (errtype AppError NotFound)", &diag);
     try std.testing.expect(!v.semantic().unresolved);
     const info = findErrorForTest(&v, "AppError") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("NotFound", info.tags[0]);
@@ -1050,7 +1097,7 @@ test "candidate rollback restores the AST view and semantic snapshot" {
     var v = Verify.init(std.testing.allocator, "app.ruyi");
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn start () i32 (let x i32 1) (if true ", &diag);
+    try v.feed("(fn start () i32 (let x i32 1) (if true ", &diag);
     const before = v.feedback();
     const before_expected = try std.testing.allocator.dupe(u8, v.semantic().expected);
     defer std.testing.allocator.free(before_expected);
@@ -1060,6 +1107,29 @@ test "candidate rollback restores the AST view and semantic snapshot" {
     try std.testing.expectEqual(before, v.feedback());
     try std.testing.expectEqualStrings(before_expected, v.semantic().expected);
     try std.testing.expect(v.ast() != null);
+}
+
+test "forward declarations expose signatures and reject missing definitions at finish" {
+    var v = Verify.init(std.testing.allocator, "app.ruyi");
+    defer v.deinit();
+    var diag: Text = "";
+    try v.feed("(decl even ((n i32)) bool) (fn odd ((n i32)) bool (if (= n 0) false (even (- n 1)))) (fn even ((n i32)) bool (if (= n 0) true (odd (- n 1)))) (fn start () i32 ", &diag);
+    try std.testing.expect(hasFunctionForTest(&v, "even"));
+    const completions = try v.completions(std.testing.allocator);
+    defer completions.deinit(std.testing.allocator);
+    try std.testing.expect(hasCompletion(completions.items, "even"));
+    try v.feed("(if (even (int i32 4)) 0 1))", &diag);
+    try v.finish(&diag);
+
+    var missing = Verify.init(std.testing.allocator, "app.ruyi");
+    defer missing.deinit();
+    try missing.feed("(decl pending () i32) (fn start () i32 0)", &diag);
+    try std.testing.expectError(error.InvalidSource, missing.finish(&diag));
+}
+
+fn hasFunctionForTest(v: *const Verify, name: Text) bool {
+    for (v.semantic().functions) |function| if (std.mem.eql(u8, function.name, name)) return true;
+    return false;
 }
 
 fn findAtom(node: Node, atom: Text) ?Node {

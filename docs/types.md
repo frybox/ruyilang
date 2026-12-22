@@ -26,13 +26,12 @@
 
 函数类型按 `(fn (T*) T Fx?)` 书写，例如 `(fn (i32 i32) i32)`、`(fn () unit (effects file.read))`。Effect 还包括 `io.read`、`io.write`、`env.read`、`clock.read`、`random.read`、`file.write`、`process.exec`、`net.connect`、`net.listen` 和 `tool.call`；当前宿主已实现全部这些 Effect。`file.read` 授权按路径读取文件、目录和 cwd；`io.read` 授权从宿主读取字节通道，标准输入走这一项；`io.write` 授权写标准输出和标准错误。Effect 集合是类型的一部分：实参 Effect 集合是目标 Effect 集合的子集时，函数值可赋给目标类型；调用时调用者的 Effect 必须覆盖被调者的全部 Effect。
 
-函数值只能是顶层函数名（可带包限定）或类型为函数类型的局部绑定。没有 lambda 和闭包。列表头可以是返回函数的表达式：
+函数值只能是顶层函数名（可带包限定）、类型方法限定名 `Type.method` 或类型为函数类型的局部绑定。没有 lambda 和闭包。列表头可以是返回函数的表达式：
 
 ```ruyi
-(module higher
-  (fn inc ((x i32)) i32 (+ x 1))
-  (fn apply ((f (fn (i32) i32)) (x i32)) i32 (f x))
-  (fn main () i32 (apply inc 41)))
+(fn inc ((x i32)) i32 (+ x 1))
+(fn apply ((f (fn (i32) i32)) (x i32)) i32 (f x))
+(fn main () i32 (apply inc 41))
 ```
 
 `(f x)` 中 `f` 是局部函数值，通过间接调用执行；`inc` 作为参数时被加载为函数值引用。
@@ -48,12 +47,11 @@
 字段名必须是非保留 ASCII 标识符 `[A-Za-z_][A-Za-z0-9_]*`，在同一记录内唯一。字段名和对应类型相同、顺序不同时，两个记录类型仍匹配。字段初始化式按源码顺序求值。类型可以嵌套在数组、切片、Result 和记录中。
 
 ```ruyi
-(module demo
-  (fn sample () (record (count usize) (weights (array 2 f32)))
-    (record_of ((weights (array 2 f32) (array_of f32 (float f32 0.25) (float f32 0.75)))
-                (count usize 2))))
-  (fn first () f32
-    (at (. (sample) weights) 0)))
+(fn sample () (record (count usize) (weights (array 2 f32)))
+  (record_of ((weights (array 2 f32) (array_of f32 (float f32 0.25) (float f32 0.75)))
+              (count usize 2))))
+(fn first () f32
+  (at (. (sample) weights) 0))
 ```
 
 `sample` 的最后一个表达式就是返回值；`first` 用 `(. E N)` 读取字段。字段访问也可以写成 `(field E N)`。
@@ -67,7 +65,7 @@
 `format` 用模板和标量实参构造字符串：`{}` 顺序取实参，`{N}` 取第 N 个实参，`{{` 与 `}}` 表示字面花括号；整数支持 `{:x}`、`{:X}`、`{:o}`、`{:b}`，浮点支持 `{:.N}`（0 到 32 位小数）。`text_join` 用分隔符连接字符串序列，`to_string` 接受标量或 `Json`。
 
 ```ruyi
-(module data (import std.io)
+(import std.io)
   (fn start () i32 (effects io.write)
     (let v (vec i32) (vec_of i32 1 2))
     (vec_push v 3)
@@ -76,42 +74,54 @@
     (let out (result unit) (std.io.print (sb_build b)))
     (match (vec_pop v)
       (ok last (if (= last 3) 0 1))
-      (err e 2))))
+      (err e 2)))
 ```
 
 `Json` 表示 `null`、`bool`、整数、浮点、字符串、数组或对象。`json_parse` 返回 `(result Json)`，`json_serialize` 生成紧凑 JSON，`json_type` 返回 `null`、`bool`、`int`、`float`、`string`、`array` 或 `object`。`json_get` 按对象键取值，`json_index` 按 `usize` 取数组元素，缺失返回 `NotFound`；`json_len` 返回字符串字节数、数组元素数或对象成员数。`json_as_string`、`json_as_int`、`json_as_float`、`json_as_bool` 只在类型匹配时成功，`json_as_float` 也接受整数。
 
 ```ruyi
-(module payload
-  (fn count ((value Json)) usize
-    (match (json_get value "items")
-      (ok items (json_len items))
-      (err e 0)))
+(fn count ((value Json)) usize
+  (match (json_get value "items")
+    (ok items (json_len items))
+    (err e 0)))
 
-  (fn valid ((value Json)) bool
-    (match (json_validate "{\"type\":\"object\",\"required\":[\"items\"]}" value)
-      (ok u true)
-      (err e false)))
+(fn valid ((value Json)) bool
+  (match (json_validate "{\"type\":\"object\",\"required\":[\"items\"]}" value)
+    (ok u true)
+    (err e false)))
 
-  (fn roundtrip ((text string)) (result string)
-    (let value Json (try (json_parse text)))
-    (ok (json_serialize value))))
+(fn roundtrip ((text string)) (result string)
+  (let value Json (try (json_parse text)))
+  (ok (json_serialize value)))
 ```
 
 `count` 的 `err` 臂字面量沿用 `ok` 臂的 `usize` 类型。`json_validate` 的 schema 支持类型名字符串（`any`、`null`、`bool`、`integer`、`number`、`string`、`array`、`object`），以及含 `type`、`items`、`properties`、`required`、`minItems`、`maxItems`、`enum`、`const` 的对象。
 
 解析输入上限 8 MiB、嵌套上限 128 层；语法错误、非有限数字、孤立代理项、无效 UTF-8 和尾随内容返回 `Invalid`。`json_of_float` 拒绝非有限浮点。JSON 对象保留重复键和书写顺序。
 
-## 方法与 UFCS
+## 类型方法与 UFCS
 
-调用 `(obj.method args)` 时，如果 `obj` 不是已导入的包别名，且 `method` 是当前模块的顶层函数，编译器把它改写为 `(method obj args)`。接收者是计算表达式时，直接写 `(method E args)`。
+用户类型的方法写在类型外，接收者作为首个参数显式声明：
 
 ```ruyi
-(module methods
-  (fn twice ((x i32)) i32 (* x 2))
-  (fn main () i32
-    (let x i32 21)
-    (x.twice)))
+(type Point (record (x i32) (y i32)))
+(fn Point.sum ((self Point)) i32 (+ (field self x) (field self y)))
+(fn Point.moved ((self Point) (dx i32)) Point
+  (record_of ((x i32 (+ (field self x) dx)) (y i32 (field self y)))))
+(fn start () i32
+  (let p Point (record_of ((x i32 2) (y i32 3))))
+  (p.sum))
+```
+
+`(p.sum)` 按 `p` 的静态类型查找方法，等价于 `(Point.sum p)`；接收者不是局部名字时写成 `(Point.sum E ...)`。方法可用 `(decl Point.sum ...)` 前向声明，`Point.sum` 也可作为函数值，其类型包含接收者首参 `(fn (Point) i32)`。方法名不能与所属枚举的变体重名；不同别名若解析为同一结构记录，共享方法集合且不能声明同名方法；方法与用户类型一样只在当前源文件可见，不能给导入类型补方法。
+
+若存在同名普通顶层函数，调用 `(obj.method args)` 时仍沿用既有 UFCS 改写为 `(method obj args)`。接收者是计算表达式时，直接写 `(method E args)`。
+
+```ruyi
+(fn twice ((x i32)) i32 (* x 2))
+(fn main () i32
+  (let x i32 21)
+  (x.twice))
 ```
 
 包限定名优先：`(std.math.square_i32 3)` 按包函数解析，不做 UFCS。
@@ -121,13 +131,12 @@
 `Error` 是内置错误类型，标签为 `Denied`、`Io`、`Invalid`、`EndOfInput`、`NotFound`。模块可以声明命名错误类型，`(errtype N ErrItem*)` 中每项要么是本地标签，要么是 `(includes TE)` 形式的直接成员错误类型：
 
 ```ruyi
-(module app
-  (errtype StorageError NotFound)
-  (errtype NetworkError Timeout)
-  (errtype AppError
-    (includes StorageError)
-    (includes NetworkError)
-    InvalidPath))
+(errtype StorageError NotFound)
+(errtype NetworkError Timeout)
+(errtype AppError
+  (includes StorageError)
+  (includes NetworkError)
+  InvalidPath)
 ```
 
 `AppError` 拥有本地标签 `AppError.InvalidPath` 和两个直接成员错误类型。成员标签保留自己的类型身份，`StorageError.NotFound` 不会变成 `AppError.NotFound`；`AppError` 自身不定义 `NotFound`，在期望 `AppError` 的位置写 `.NotFound` 会解析到直接成员 `StorageError.NotFound`。包含关系不得成环，每个错误类型至少有一项。需要把内置错误并入自定义类型时写 `(includes Error)`：

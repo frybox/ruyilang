@@ -7,17 +7,16 @@
 创建 `lib/util.ruyi`，字节必须完全一致，包括末尾一个换行。
 
 ```ruyi
-(module util (fn twice ((x i32)) i32 (+ x x)))
+(fn twice ((x i32)) i32 (+ x x))
 ```
 
 把 `main.ruyi` 和 `ruyi.pkg` 放在 `lib` 的父目录。入口源文件可以任意命名。
 
 ```ruyi
-(module app
-  (import util)
-  (import std.math)
-  (fn start () i32
-    (util.twice (std.math.square_i32 3))))
+(import util)
+(import std.math)
+(fn start () i32
+  (util.twice (std.math.square_i32 3)))
 ```
 
 ```lisp
@@ -33,25 +32,23 @@
 跨包调用使用统一应用形式：列表头是包限定名时按包函数解析。包限定函数也可以作为函数值传递：
 
 ```ruyi
-(module app
-  (import util)
-  (fn apply ((f (fn (i32) i32)) (x i32)) i32 (f x))
-  (fn start () i32 (apply util.twice 9)))
+(import util)
+(fn apply ((f (fn (i32) i32)) (x i32)) i32 (f x))
+(fn start () i32 (apply util.twice 9))
 ```
 
-`(obj.method args)` 在 `obj` 不是已导入包别名，且 `method` 是当前模块的顶层函数时，改写为 `(method obj args)`。计算出的接收者写成 `(method E args)`。字段访问使用 `(. E N)`，不要写成裸点号值。
+`(obj.method args)` 在 `obj` 是局部绑定且其类型有同名类型方法时，调用该类型方法并把接收者作为首个实参；否则若 `method` 是当前模块的普通顶层函数，就改写为 `(method obj args)`。计算出的接收者写成 `(Type.method E args)`。类型方法只在声明它的源文件内可见，不支持给导入类型补方法。字段访问使用 `(. E N)`，不要写成裸点号值。
 
 ## 跨包错误类型
 
 导入的命名错误类型写作 `pkg.Type`，标签写作 `pkg.Type.Tag`；期望类型已知时也可以写 `.Tag`。当前模块可以用 `(includes pkg.Type)` 把它加入自己的直接成员，也可以用 `pkg.Type.Tag` 或 `.Tag` 构造错误值：
 
 ```ruyi
-(module app
-  (import storage)
-  (errtype AppError (includes storage.StorageError) InvalidPath)
-  (fn load ((id i32)) (result string AppError)
-    (let data string (try (storage.read id)))
-    (ok data)))
+(import storage)
+(errtype AppError (includes storage.StorageError) InvalidPath)
+(fn load ((id i32)) (result string AppError)
+  (let data string (try (storage.read id)))
+  (ok data))
 ```
 
 成员身份不会展开：`AppError` 只把 `storage.StorageError` 当作一个直接成员，`try` 因直接成员关系而合法，但 `AppError` 不复制 `storage.StorageError` 的标签。解析器给导入的错误类型分配内部名并改写 `includes`、类型位置和限定错误标签；前导点标签留给编译器按期望类型解析。标签所属类型在多包之间保持不同。包函数签名中的 Result 也按同样规则改写。
@@ -65,7 +62,7 @@ row      = (root module-name (alias*))
 ```
 
 - 清单使用如意的 S 表达式词法。括号和 ASCII 空白分隔原子。除显式列表外，每个字段是单个原子。不支持引号和注释。
-- 恰好一个 `root` 行命名入口模块。每个 `pkg` 行把一个本地别名绑定到路径和哈希。文件必须声明 `(module alias ...)`。别名是大小写敏感的如意标识符。根模块与本地包的名字互不相同。包路径和别名各自唯一。行顺序没有影响。
+- 恰好一个 `root` 行命名入口模块。每个 `pkg` 行把一个本地别名绑定到路径和哈希；清单的行名和别名构成模块身份，源文件不声明模块名。别名是大小写敏感的如意标识符。根模块与本地包的名字互不相同。包路径和别名各自唯一。行顺序没有影响。
 - 每行的最后一个列表命名该模块可以导入的本地包。列表中的每个名字都必须有 `pkg` 行，且在同一个列表中至多出现一次。`()` 只允许标准库导入。允许声明未使用的权限。每个模块对同一个别名只能导入一次。导入可以出现在模块函数之间的任意位置。
 - 解析器在遇到第一个本地导入时打开入口源文件目录下的 `ruyi.pkg`。所有包路径都相对于该目录。路径由斜杠分隔的非空组件组成，组件只含 ASCII 字母、数字、`_`、`-` 或 `.`；`.` 和 `..` 非法。文件系统按普通符号链接语义处理。没有注册表、包搜索路径或版本选择。
 - `sha256` 是整个文件字节的 64 字符小写十六进制 SHA-256，覆盖空白和行尾。解析器先读取并校验每个可达文件，再解析同一批字节。拒绝导入环。不可达的包仍需要合法的清单条目，但它们的文件不会被打开。
@@ -169,15 +166,14 @@ row      = (root module-name (alias*))
 `std.process.run` 直接以参数数组执行程序，不经过 shell；`run_with` 额外设置工作目录、标准输入和环境。`cwd` 为空表示继承，非空时必须是 `--root` 内的相对目录。`env` 完整替换子进程环境，空数组表示空环境；需要继承时使用 `std.process.run`。返回值记录退出码 `code`、信号 `signal` 和分别收集的 `stderr`、`stdout`。宿主限制参数最多 64 个、总长 64 KiB，标准输入 1 MiB，每路输出 1 MiB，环境最多 64 项、总长 64 KiB，默认超时 30 秒；`RUYI_PROC_TIMEOUT_MS` 可在 1 到 300000 毫秒间调整。
 
 ```ruyi
-(module reader
-  (import std.io)
-  (fn next ((cap IoReadCap)) (result u8) (effects io.read)
-    (std.io.read cap)))
+(import std.io)
+(fn next ((cap IoReadCap)) (result u8) (effects io.read)
+  (std.io.read cap))
 ```
 
 ## 版本与兼容性
 
-如意当前的语言版本是 `0.6`，字节码头记录 `language_major = 0` 和 `language_minor = 6`；字节码格式版本独立，当前为 `3`。标准库与编译器一起发布，内置模块的源码由构建产物决定，没有独立的库版本号。标准库只做增量扩展：新增函数不改变已有签名；删除函数、改名或改变参数、结果和 Effect 会同步更新本页和规范。当前处于语言初始定义阶段，Effect 划分可以调整；`io.read` 管标准输入，`file.read` 管文件系统路径。
+如意当前的语言版本是 `0.7`，字节码头记录 `language_major = 0` 和 `language_minor = 7`；字节码格式版本独立，当前为 `3`。标准库与编译器一起发布，内置模块的源码由构建产物决定，没有独立的库版本号。标准库只做增量扩展：新增函数不改变已有签名；删除函数、改名或改变参数、结果和 Effect 会同步更新本页和规范。当前处于语言初始定义阶段，Effect 划分可以调整；`io.read` 管标准输入，`file.read` 管文件系统路径。
 
 本地包没有版本字段。一个依赖由别名、相对路径、整文件 SHA-256 和允许导入列表唯一确定；升级就是替换文件并更新摘要，没有注册表、版本范围和自动选择。摘要变化视为不兼容变更，升级前应审查源码差异，再把新摘要提交到 `ruyi.pkg`。清单只锁定直接依赖，传递依赖由各包自己的清单行锁定；每个可达文件都会在解析前重新校验摘要。
 

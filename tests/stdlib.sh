@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 
 cat > stdlib.ruyi <<'EOF'
-(module stdlib
+
   (import std.text)
   (import std.json)
   (import std.collections)
@@ -87,7 +87,7 @@ cat > stdlib.ruyi <<'EOF'
     (effects random.read)
     (match (std.random.below 0)
       (ok n 1)
-      (err e (if (= e .Invalid) 0 2)))))
+      (err e (if (= e .Invalid) 0 2))))
 EOF
 
 expected=$(cat <<'EOF'

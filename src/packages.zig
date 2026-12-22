@@ -16,8 +16,11 @@ const Module = struct {
     name: Text,
     symbols: Symbols = .empty,
     types: Symbols = .empty,
-    /// 模块局部用户类型名。它们不从其他模块导入，也不做包限定改写。
-    user_types: Names = .empty,
+    /// 模块局部用户类型名到扁平名的映射。它们不从其他模块导入。
+    user_types: Symbols = .empty,
+    method_names: Names = .empty,
+    forward_decls: Names = .empty,
+    fn_defs: Names = .empty,
     imports: std.StringHashMapUnmanaged(*Module) = .empty,
     ready: bool = false,
 };
@@ -31,6 +34,21 @@ fn tag(n: Node, name: Text) bool {
 }
 
 const ident = sexpr.identifier;
+
+fn validFunctionName(name: Text) bool {
+    if (ident(name)) return true;
+    const dot = std.mem.indexOfScalar(u8, name, '.') orelse return false;
+    if (dot == 0 or dot + 1 == name.len) return false;
+    if (std.mem.indexOfScalar(u8, name[dot + 1 ..], '.') != null) return false;
+    return ident(name[0..dot]) and ident(name[dot + 1 ..]);
+}
+
+fn moduleNameFromPath(path: Text) Text {
+    const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
+    const stem = if (std.mem.indexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
+    if (!ident(stem)) return "main";
+    return stem;
+}
 
 fn builtin(name: Text) ?Text {
     if (same(name, "std.math")) return @embedFile("stdlib/math.ruyi");
@@ -61,6 +79,7 @@ const Context = struct {
     a: Allocator,
     dir: Text,
     root: Text,
+    root_module: ?*Module = null,
     diag: *Text,
     partial: bool = false,
     pins: std.StringHashMapUnmanaged(Pin) = .empty,
@@ -97,6 +116,19 @@ const Context = struct {
         };
     }
 
+    fn parseModuleFile(c: *Context, origin: Text, source: Text, name: Text) !Node {
+        const forms = sexpr.parseSequence(c.a, origin, source, c.diag) catch |err| switch (err) {
+            error.InvalidSyntax => return c.fail("{s}: {s}", .{ origin, c.diag.* }),
+            else => return err,
+        };
+        for (forms) |form| if (tag(form, "module")) return c.fail("module wrapper is not supported in '{s}'", .{origin});
+        const children = try c.a.alloc(Node, forms.len + 2);
+        children[0] = .{ .atom = "module", .children = &.{}, .origin = origin, .offset = 0 };
+        children[1] = .{ .atom = name, .children = &.{}, .origin = origin, .offset = 0 };
+        for (forms, 2..) |form, i| children[i] = form;
+        return .{ .atom = null, .children = children, .origin = origin, .offset = forms[0].offset };
+    }
+
     fn allows(c: *Context, n: Node) !Names {
         if (n.atom != null) return c.fail("expected dependency list in ruyi.pkg", .{});
         var names: Names = .empty;
@@ -122,14 +154,17 @@ const Context = struct {
             const r = row.children;
             if (tag(row, "root") and r.len == 3) {
                 if (has_root) return c.fail("duplicate root in ruyi.pkg", .{});
-                if (!same(r[1].atom orelse "", c.root)) return c.fail("ruyi.pkg root must name module '{s}'", .{c.root});
+                const name = r[1].atom orelse "";
+                if (!ident(name)) return c.fail("invalid root name '{s}' in ruyi.pkg", .{name});
+                c.root = name;
+                if (c.root_module) |rm| rm.name = name;
                 c.root_allows = try c.allows(r[2]);
                 has_root = true;
             } else if (tag(row, "pkg") and r.len == 5) {
                 const name = r[1].atom orelse "";
                 const path = r[2].atom orelse "";
                 const digest = r[3].atom orelse "";
-                if (!ident(name) or same(name, c.root)) return c.fail("invalid package name '{s}' in ruyi.pkg", .{name});
+                if (!ident(name)) return c.fail("invalid package name '{s}' in ruyi.pkg", .{name});
                 if (!relative(path)) return c.fail("invalid package path '{s}' in ruyi.pkg", .{path});
                 if (digest.len != 64) return c.fail("invalid SHA-256 pin for '{s}'", .{name});
                 for (digest) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return c.fail("invalid SHA-256 pin for '{s}'", .{name});
@@ -140,6 +175,8 @@ const Context = struct {
             } else return c.fail("invalid ruyi.pkg entry", .{});
         }
         if (!has_root) return c.fail("missing root in ruyi.pkg", .{});
+        var pinned = c.pins.keyIterator();
+        while (pinned.next()) |name| if (same(name.*, c.root)) return c.fail("invalid package name '{s}' in ruyi.pkg", .{name.*});
         try c.checkAllows(&c.root_allows);
         var it = c.pins.valueIterator();
         while (it.next()) |pin| try c.checkAllows(&pin.allows);
@@ -166,9 +203,7 @@ const Context = struct {
             if (!same(&std.fmt.bytesToHex(hash, .lower), pin.digest)) return c.fail("SHA-256 mismatch for '{s}' ({s})", .{ alias, pin.path });
             break :blk bytes;
         };
-        const tree = try c.parse(alias, src);
-        const expected = if (embedded != null) alias[4..] else alias;
-        if (!tag(tree, "module") or tree.children.len < 2 or !same(tree.children[1].atom orelse "", expected)) return c.fail("package '{s}' must declare module '{s}'", .{ alias, expected });
+        const tree = try c.parseModuleFile(alias, src, alias);
         const m = try c.a.create(Module);
         m.* = .{ .name = alias };
         const index = c.modules.count();
@@ -209,11 +244,24 @@ const Context = struct {
     fn resolveType(m: *Module, s: Text) ?Text {
         if (same(s, "Error")) return "Error";
         if (m.types.get(s)) |flat| return flat;
+        if (m.user_types.get(s)) |flat| return flat;
         if (splitImport(m, s)) |split| {
             if (std.mem.indexOfScalar(u8, split.rest, '.') != null) return null;
             return split.module.types.get(split.rest);
         }
         return null;
+    }
+
+    /// 把本地用户类型限定名 Type.Member 的 Type 改写为模块扁平名。
+    fn rewriteUserTypeRef(c: *Context, m: *Module, s: Text) !?Text {
+        const dot = std.mem.lastIndexOfScalar(u8, s, '.') orelse return null;
+        if (dot == 0 or dot + 1 == s.len) return null;
+        const owner = s[0..dot];
+        const member = s[dot + 1 ..];
+        if (std.mem.indexOfScalar(u8, member, '.') != null) return null;
+        const flat = m.user_types.get(owner) orelse return null;
+        if (same(flat, owner)) return s;
+        return try std.fmt.allocPrint(c.a, "{s}.{s}", .{ flat, member });
     }
 
     fn resolveTag(c: *Context, m: *Module, s: Text) !?Text {
@@ -295,13 +343,6 @@ const Context = struct {
         return s.len > 0 and (std.ascii.isAlphabetic(s[0]) or s[0] == '_') and std.mem.indexOfScalar(u8, s, '.') != null;
     }
 
-    fn isUserTypeHead(m: *Module, s: Text) bool {
-        const split = std.mem.lastIndexOfScalar(u8, s, '.') orelse return false;
-        if (split == 0 or split + 1 == s.len) return false;
-        if (std.mem.indexOfScalar(u8, s[split + 1 ..], '.') != null) return false;
-        return m.user_types.contains(s[0..split]);
-    }
-
     fn rewrite(c: *Context, m: *Module, n: *Node) !void {
         if (n.hole) return;
         if (n.atom) |s| {
@@ -310,8 +351,11 @@ const Context = struct {
             if (s[0] == '.') return;
             if (std.ascii.isDigit(s[0]) or s[0] == '-' or s[0] == '+') return;
             if (std.mem.indexOfScalar(u8, s, '.') != null) {
-                // 本地枚举构造按 Type.Variant 保留，交给类型检查解析。
-                if (isUserTypeHead(m, s)) return;
+                // 本地用户类型限定名（枚举变体或方法）按扁平类型名保留给类型检查。
+                if (try c.rewriteUserTypeRef(m, s)) |flat| {
+                    n.atom = flat;
+                    return;
+                }
                 // 值位置的点号名可能是错误标签或包限定函数；模块级命名空间保证二者不重名。
                 if (try c.resolveTag(m, s)) |full| {
                     n.atom = full;
@@ -342,21 +386,26 @@ const Context = struct {
                     };
             }
             if (head_text.len > 0 and head_text[0] != '"') {
-                if (isUserTypeHead(m, head_text)) {
-                    // 本地枚举构造 (Type.Variant ...) 由类型检查处理。
+                if (try c.rewriteUserTypeRef(m, head_text)) |flat| {
+                    n.children[0].atom = flat;
                 } else if (qualified(m, head_text) != null) {
                     n.children[0].atom = try c.target(m, head_text);
                 } else if (ufcs(head_text)) |u| {
-                    if (!m.symbols.contains(u.method)) {
-                        // 没有同名顶层函数就不是 UFCS，按缺失的包导入报告。
-                        n.children[0].atom = try c.target(m, head_text);
-                    } else {
+                    if (m.symbols.get(u.method)) |flat| {
+                        // 同名顶层函数沿用既有 UFCS 改写。
                         const old = n.children;
                         const out = try c.a.alloc(Node, old.len + 1);
-                        out[0] = .{ .atom = m.symbols.get(u.method).?, .children = &.{}, .origin = old[0].origin, .offset = old[0].offset };
+                        out[0] = .{ .atom = flat, .children = &.{}, .origin = old[0].origin, .offset = old[0].offset };
                         out[1] = .{ .atom = u.receiver, .children = &.{}, .origin = old[0].origin, .offset = old[0].offset };
                         for (old[1..], 2..) |child, i| out[i] = child;
                         n.children = out;
+                        for (n.children[2..]) |*child| try c.rewrite(m, child);
+                        return;
+                    }
+                    if (m.method_names.contains(u.method)) {
+                        // 模块内声明了同名类型方法，留给编译器按接收者静态类型解析。
+                    } else {
+                        n.children[0].atom = try c.target(m, head_text);
                     }
                 } else if (packageName(head_text)) {
                     n.children[0].atom = try c.target(m, head_text);
@@ -365,6 +414,8 @@ const Context = struct {
                     n.children[0].atom = flat;
                 }
             }
+            for (n.children[1..]) |*child| try c.rewrite(m, child);
+            return;
         }
         for (n.children) |*child| try c.rewrite(m, child);
     }
@@ -427,6 +478,35 @@ const Context = struct {
         try c.forms.append(c.a, form);
     }
 
+    fn linkDecl(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
+        if (c.partial and (form.children.len < 2 or form.children[1].hole)) return;
+        form.children[1].atom = flat_name;
+        if (form.children.len < 4) {
+            if (c.partial) return;
+            return c.fail("expected forward declaration", .{});
+        }
+        if (c.partial and (form.children[2].hole or form.children[3].hole)) return;
+        if (form.children.len > 5 or (form.children.len == 5 and !tag(form.children[4], "effects") and !form.children[4].hole)) {
+            if (c.partial) {
+                try c.forms.append(c.a, form);
+                return;
+            }
+            return c.fail("forward declaration takes a parameter list, result type and optional effects", .{});
+        }
+        for (form.children[2].children) |*param| {
+            if (param.hole) return;
+            if (param.children.len != 2) {
+                if (c.partial) return;
+                return c.fail("expected (name type) parameter", .{});
+            }
+            if (param.children[0].hole or param.children[1].hole) return;
+            try c.checkBinding(m, param.children[0], "parameter");
+            try c.rewriteType(m, &param.children[1]);
+        }
+        try c.rewriteType(m, &form.children[3]);
+        try c.forms.append(c.a, form);
+    }
+
     fn linkErrorType(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
         if (c.partial and (form.children.len < 2 or form.children[1].hole)) return;
         form.children[1].atom = flat_name;
@@ -443,6 +523,11 @@ const Context = struct {
     }
 
     fn linkType(c: *Context, m: *Module, form: Node) !void {
+        if (form.children.len > 1) {
+            if (form.children[1].atom) |local| {
+                if (m.user_types.get(local)) |flat| form.children[1].atom = flat;
+            }
+        }
         if (c.partial and (form.children.len < 3 or form.children[2].hole)) {
             try c.forms.append(c.a, form);
             return;
@@ -489,7 +574,7 @@ const Context = struct {
                 try m.imports.put(c.a, alias, try c.dependency(m, alias));
             } else if (tag(form, "tool")) {
                 if (index != null) return c.fail("tool declarations are only allowed in the root module", .{});
-            } else if (!tag(form, "fn") and !tag(form, "errtype") and !tag(form, "type")) return c.fail("expected fn, errtype, type, tool or import in '{s}'", .{m.name});
+            } else if (!tag(form, "fn") and !tag(form, "decl") and !tag(form, "errtype") and !tag(form, "type")) return c.fail("expected fn, decl, errtype, type, tool or import in '{s}'", .{m.name});
         }
         for (tree.children[2..]) |form| {
             if (c.partial and (form.hole or form.children.len < 2 or form.children[1].hole)) continue;
@@ -508,11 +593,27 @@ const Context = struct {
                 if (!ident(name)) return c.fail("invalid type name in '{s}'", .{m.name});
                 if ((try m.user_types.getOrPut(c.a, name)).found_existing)
                     return c.fail("duplicate type '{s}' in '{s}'", .{ name, m.name });
-            } else if (tag(form, "fn")) {
+                m.user_types.getPtr(name).?.* = try c.flatName(index, name);
+            }
+        }
+        for (tree.children[2..]) |form| {
+            if (c.partial and (form.hole or form.children.len < 2 or form.children[1].hole)) continue;
+            if (tag(form, "fn") or tag(form, "decl")) {
                 const name = if (form.children.len > 1) form.children[1].atom orelse "" else "";
-                if (!ident(name)) return c.fail("invalid function name '{s}' in '{s}'", .{ name, m.name });
-                if (m.symbols.contains(name)) return c.fail("duplicate function '{s}' in '{s}'", .{ name, m.name });
-                try m.symbols.put(c.a, name, try c.flatName(index, name));
+                if (!validFunctionName(name)) return c.fail("invalid function name '{s}' in '{s}'", .{ name, m.name });
+                if (tag(form, "decl")) {
+                    if (m.forward_decls.contains(name)) return c.fail("duplicate forward declaration '{s}' in '{s}'", .{ name, m.name });
+                    if (m.fn_defs.contains(name) or m.symbols.contains(name))
+                        return c.fail("duplicate function '{s}' in '{s}'", .{ name, m.name });
+                    try m.symbols.put(c.a, name, try c.flatName(index, name));
+                    try m.forward_decls.put(c.a, name, {});
+                } else {
+                    if (m.fn_defs.contains(name)) return c.fail("duplicate function '{s}' in '{s}'", .{ name, m.name });
+                    if (!m.symbols.contains(name)) try m.symbols.put(c.a, name, try c.flatName(index, name));
+                    try m.fn_defs.put(c.a, name, {});
+                }
+                if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot|
+                    try m.method_names.put(c.a, name[dot + 1 ..], {});
             }
         }
         // 模块级名字共享一个命名空间：导入别名、错误类型和函数不得重名。
@@ -545,27 +646,30 @@ const Context = struct {
             } else if (tag(form, "fn")) {
                 const flat = m.symbols.get(name) orelse return c.fail("missing function '{s}' in '{s}'", .{ name, m.name });
                 try c.linkFunction(m, form, flat);
-            } else return c.fail("expected fn, errtype, type, tool or import in '{s}'", .{m.name});
+            } else if (tag(form, "decl")) {
+                const flat = m.symbols.get(name) orelse return c.fail("missing forward declaration '{s}' in '{s}'", .{ name, m.name });
+                try c.linkDecl(m, form, flat);
+            } else return c.fail("expected fn, decl, errtype, type, tool or import in '{s}'", .{m.name});
         }
     }
 
     fn run(c: *Context, tree: Node) !Node {
         if (!tag(tree, "module") or tree.children.len < 2) {
             if (c.partial) return tree;
-            return c.fail("expected (module name ...)", .{});
+            return c.fail("expected ...", .{});
         }
         if (tree.children[1].hole) {
             if (c.partial) return tree;
-            return c.fail("expected (module name ...)", .{});
+            return c.fail("expected ...", .{});
         }
         c.root = tree.children[1].atom orelse {
             if (c.partial) return tree;
-            return c.fail("expected (module name ...)", .{});
+            return c.fail("expected ...", .{});
         };
         var has_import = false;
         for (tree.children[2..]) |form| {
             if (tag(form, "import")) has_import = true;
-            if (tag(form, "fn") and form.children.len > 1) {
+            if ((tag(form, "fn") or tag(form, "decl")) and form.children.len > 1) {
                 const name = form.children[1].atom orelse continue;
                 if (std.mem.startsWith(u8, name, c.prefix)) {
                     var end = c.prefix.len;
@@ -576,6 +680,7 @@ const Context = struct {
         }
         if (!has_import and !hasDot(tree)) return tree;
         var root = Module{ .name = c.root };
+        c.root_module = &root;
         try c.forms.appendSlice(c.a, tree.children[0..2]);
         try c.lower(&root, tree, null);
         var out = tree;
@@ -584,7 +689,7 @@ const Context = struct {
     }
 
     fn runSource(c: *Context, path: Text, source: Text) !Node {
-        const tree = try sexpr.parseFile(c.a, path, source, c.diag);
+        const tree = try c.parseModuleFile(path, source, moduleNameFromPath(path));
         return c.run(tree);
     }
 };
@@ -655,7 +760,7 @@ fn resolve(a: Allocator, path: Text, src: Text, diag: *Text) !Text {
 test "embedded modules preserve root names and require direct imports" {
     const a = std.testing.allocator;
     var diag: Text = "";
-    const src = "(module root (import std.math) (import std.io) (import std.env) (import std.fs) (fn ruyi_pkg_0_square_i32 () i32 (let square i32 (std.math.square_i32 4)) square) (fn env_args () (slice string) (effects env.read) (std.env.args)) (fn cwd_value () (result string) (effects file.read) (std.fs.cwd)))";
+    const src = "(import std.math) (import std.io) (import std.env) (import std.fs) (fn ruyi_pkg_0_square_i32 () i32 (let square i32 (std.math.square_i32 4)) square) (fn env_args () (slice string) (effects env.read) (std.env.args)) (fn cwd_value () (result string) (effects file.read) (std.fs.cwd))";
     const flat = try resolve(a, "root.ruyi", src, &diag);
     defer a.free(flat);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(fn ruyi_pkg_0_square_i32 ()") != null);
@@ -665,10 +770,10 @@ test "embedded modules preserve root names and require direct imports" {
     try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg__3_cwd)") != null);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(import") == null);
     const cases = [_]struct { Text, Text }{
-        .{ "(module root (fn f () i32 (std.math.max_i32 1 2)))", "did not import" },
-        .{ "(module root (import std.math) (fn f () i32 (std.math.missing)))", "unknown package function" },
-        .{ "(module root (import std.math) (import std.math))", "duplicate import" },
-        .{ "(module root (import std.unknown))", "unknown package" },
+        .{ "(fn f () i32 (std.math.max_i32 1 2))", "did not import" },
+        .{ "(import std.math) (fn f () i32 (std.math.missing))", "unknown package function" },
+        .{ "(import std.math) (import std.math)", "duplicate import" },
+        .{ "(import std.unknown)", "unknown package" },
     };
     for (cases) |case| {
         try std.testing.expectError(error.InvalidPackage, resolve(a, "root.ruyi", case[0], &diag));
@@ -677,10 +782,47 @@ test "embedded modules preserve root names and require direct imports" {
     }
 }
 
+test "forward declarations are renamed and linked with their definitions" {
+    const a = std.testing.allocator;
+    var diag: Text = "";
+    const lib = "(decl helper ((x i32)) i32) (fn twice ((x i32)) i32 (helper (helper x))) (fn helper ((x i32)) i32 (+ x 1))";
+    const source = try std.fmt.allocPrint(a, "(import lib) (fn run () i32 (lib.twice 3))", .{});
+    defer a.free(source);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", arena.allocator());
+    const f = Fixture{ .dir = temp.dir, .a = arena.allocator(), .root_path = try std.fs.path.join(arena.allocator(), &.{ dir, "main.ruyi" }) };
+    const pin = try f.pin("lib", lib, "");
+    try f.manifest("lib", &.{pin});
+    const flat = try resolve(arena.allocator(), f.root_path, source, &diag);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(decl ruyi_pkg_0_helper ((x i32)) i32)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(fn ruyi_pkg_0_helper ((x i32)) i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg_0_helper (ruyi_pkg_0_helper x))") != null);
+}
+
+test "package-local types and methods are flattened consistently" {
+    const a = std.testing.allocator;
+    var diag: Text = "";
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", arena.allocator());
+    const f = Fixture{ .dir = temp.dir, .a = arena.allocator(), .root_path = try std.fs.path.join(arena.allocator(), &.{ dir, "main.ruyi" }) };
+    const lib = try f.pin("lib", "(type Point (record (x i32))) (fn Point.get ((self Point)) i32 (field self x)) (fn answer () i32 (let p Point (record_of ((x i32 42)))) (p.get))", "");
+    try f.manifest("lib", &.{lib});
+    const flat = try resolve(arena.allocator(), f.root_path, "(import lib) (fn run () i32 (lib.answer))", &diag);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(type ruyi_pkg_0_Point (record (x i32)))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(fn ruyi_pkg_0_Point.get ((self ruyi_pkg_0_Point)) i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(p.get)") != null);
+}
+
 test "ufcs rewrites receiver calls to current module functions" {
     const a = std.testing.allocator;
     var diag: Text = "";
-    const src = "(module root (fn twice ((x i32)) i32 (* x 2)) (fn usefn () i32 (let x i32 21) (x.twice)))";
+    const src = "(fn twice ((x i32)) i32 (* x 2)) (fn usefn () i32 (let x i32 21) (x.twice))";
     const flat = try resolve(a, "root.ruyi", src, &diag);
     defer a.free(flat);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(twice x)") != null);
@@ -694,17 +836,17 @@ test "package functions call siblings and locals cannot shadow top-level names" 
     defer temp.cleanup();
     const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
     const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
-    const lib = try f.pin("lib", "(module lib (fn helper ((x i32)) i32 (+ x 1)) (fn twice ((x i32)) i32 (helper (helper x))) (fn bump ((x i32)) i32 (x.helper)))", "");
+    const lib = try f.pin("lib", "(fn helper ((x i32)) i32 (+ x 1)) (fn twice ((x i32)) i32 (helper (helper x))) (fn bump ((x i32)) i32 (x.helper))", "");
     try f.manifest("lib", &.{lib});
     var diag: Text = "";
-    const flat = try resolve(a, f.root_path, "(module app (import lib) (fn run () i32 (lib.twice 3)))", &diag);
+    const flat = try resolve(a, f.root_path, "(import lib) (fn run () i32 (lib.twice 3))", &diag);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg_0_helper (ruyi_pkg_0_helper x))") != null);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg_0_helper x)") != null);
 
-    const bad = try f.pin("bad", "(module bad (fn helper ((x i32)) i32 x) (fn run () i32 (let helper i32 1) helper))", "");
+    const bad = try f.pin("bad", "(fn helper ((x i32)) i32 x) (fn run () i32 (let helper i32 1) helper)", "");
     try f.manifest("bad", &.{bad});
     const cases = [_]struct { Text, Text }{
-        .{ "(module app (import bad) (fn run () i32 0))", "local 'helper' shadows a top-level name" },
+        .{ "(import bad) (fn run () i32 0)", "local 'helper' shadows a top-level name" },
     };
     for (cases) |case| {
         var detail: Text = "";
@@ -721,9 +863,9 @@ test "package error types and tags are flattened without losing their owner" {
     defer temp.cleanup();
     const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
     const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
-    const lib = try f.pin("lib", "(module lib (errtype LibError NotFound))", "");
+    const lib = try f.pin("lib", "(errtype LibError NotFound)", "");
     try f.manifest("lib", &.{lib});
-    const src = "(module app (import lib) (errtype AppError (includes lib.LibError)) (fn bad () (result i32 AppError) (err lib.LibError.NotFound)))";
+    const src = "(import lib) (errtype AppError (includes lib.LibError)) (fn bad () (result i32 AppError) (err lib.LibError.NotFound))";
     var diag: Text = "";
     const flat = try resolve(a, f.root_path, src, &diag);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(includes ruyi_pkg_0_LibError)") != null);
@@ -738,14 +880,14 @@ test "locals may not shadow import aliases" {
     defer temp.cleanup();
     const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
     const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
-    const lib = try f.pin("lib", "(module lib (fn f () i32 1))", "");
+    const lib = try f.pin("lib", "(fn f () i32 1)", "");
     try f.manifest("lib", &.{lib});
 
     const cases = [_]struct { Text, Text }{
-        .{ "(module app (import lib) (fn run () i32 (let lib i32 1) lib))", "local 'lib' shadows import 'lib'" },
-        .{ "(module app (import lib) (fn run ((lib i32)) i32 lib))", "parameter 'lib' shadows import 'lib'" },
-        .{ "(module app (import lib) (fn run ((xs (slice i32))) i32 (for lib xs 0) 0))", "local 'lib' shadows import 'lib'" },
-        .{ "(module app (import lib) (fn run ((r (result i32))) i32 (match r (ok lib lib) (err e 0))))", "local 'lib' shadows import 'lib'" },
+        .{ "(import lib) (fn run () i32 (let lib i32 1) lib)", "local 'lib' shadows import 'lib'" },
+        .{ "(import lib) (fn run ((lib i32)) i32 lib)", "parameter 'lib' shadows import 'lib'" },
+        .{ "(import lib) (fn run ((xs (slice i32))) i32 (for lib xs 0) 0)", "local 'lib' shadows import 'lib'" },
+        .{ "(import lib) (fn run ((r (result i32))) i32 (match r (ok lib lib) (err e 0)))", "local 'lib' shadows import 'lib'" },
     };
     for (cases) |case| {
         var diag: Text = "";
@@ -754,7 +896,7 @@ test "locals may not shadow import aliases" {
     }
 
     var diag: Text = "";
-    const flat = try resolve(a, f.root_path, "(module app (import lib) (fn run () i32 (lib.f)))", &diag);
+    const flat = try resolve(a, f.root_path, "(import lib) (fn run () i32 (lib.f))", &diag);
     try std.testing.expect(std.mem.indexOf(u8, flat, "ruyi_pkg") != null);
 }
 
@@ -762,7 +904,7 @@ const Fixture = struct {
     dir: std.Io.Dir,
     a: Allocator,
     root_path: Text,
-    root_source: Text = "(module app (import left) (import right) (fn run () i32 (+ (left.f) (right.f))))",
+    root_source: Text = "(import left) (import right) (fn run () i32 (+ (left.f) (right.f)))",
 
     fn write(f: Fixture, path: Text, bytes: Text) !void {
         try f.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
@@ -796,10 +938,10 @@ test "local graph is content-pinned, deduplicated, deterministic and scoped" {
     defer temp.cleanup();
     const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
     const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
-    const shared = try f.pin("shared", "(module shared (fn f () i32 1))", "");
-    const left_src = "(module left (import shared) (fn f () i32 (shared.f)))";
+    const shared = try f.pin("shared", "(fn f () i32 1)", "");
+    const left_src = "(import shared) (fn f () i32 (shared.f))";
     const left = try f.pin("left", left_src, "shared");
-    const right = try f.pin("right", "(module right (import shared) (fn f () i32 (shared.f)))", "shared");
+    const right = try f.pin("right", "(import shared) (fn f () i32 (shared.f))", "shared");
     try f.manifest("left right", &.{ left, right, shared });
     var diag: Text = "";
     const flat = try resolve(a, f.root_path, f.root_source, &diag);
@@ -811,9 +953,9 @@ test "local graph is content-pinned, deduplicated, deterministic and scoped" {
     try f.reject("SHA-256 mismatch");
     try f.manifest("left right", &.{ try f.pin("left", left_src, ""), right, shared });
     try f.reject("undeclared dependency");
-    try f.manifest("left right", &.{ try f.pin("left", "(module other)", ""), right, shared });
-    try f.reject("must declare module 'left'");
-    try f.manifest("left right", &.{ try f.pin("left", "(module left (import right))", "right"), try f.pin("right", "(module right (import left))", "left") });
+    try f.manifest("left right", &.{ try f.pin("left", "", ""), right, shared });
+    try f.reject("expected input");
+    try f.manifest("left right", &.{ try f.pin("left", "(import right)", "right"), try f.pin("right", "(import left)", "left") });
     try f.reject("import cycle");
     try f.manifest("left", &.{});
     try f.reject("no package pin");

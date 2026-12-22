@@ -7,7 +7,15 @@ const Text = []const u8;
 const Allocator = std.mem.Allocator;
 const Binding = struct { name: Text, typ: Text, mutable: bool };
 const Names = std.StringHashMapUnmanaged(void);
-const Signature = struct { params: []const Binding, result: Text, effects: data.Effects, fn_type: Text };
+const Signature = struct { params: []const Binding, result: Text, effects: data.Effects, fn_type: Text, defined: bool = true };
+const MethodSet = std.StringHashMapUnmanaged(Text);
+const DeclName = struct {
+    text: Text,
+    owner: Text = "",
+    method_name: ?Text = null,
+    method_typ: ?Text = null,
+    pending_method: bool = false,
+};
 const Value = struct { typ: Text };
 const Callee = struct { params: []const Text, result: Text, effects: data.Effects, name: Text };
 const ErrorType = struct {
@@ -89,6 +97,8 @@ const Compiler = struct {
     error_types: std.StringHashMapUnmanaged(ErrorType) = .empty,
     /// origin -> 类型名 -> 用户类型。模块局部解析依赖源文件来源。
     user_types: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(UserType)) = .empty,
+    /// origin -> 规范类型名 -> 方法名 -> 扁平函数键。方法只在声明它的模块内可见。
+    methods: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(MethodSet)) = .empty,
     /// 规范枚举类型名 -> 声明；match 和相等比较按此判定。
     enums_by_typ: std.StringHashMapUnmanaged(*EnumType) = .empty,
     enum_count: usize = 0,
@@ -162,6 +172,74 @@ const Compiler = struct {
         const gop = try c.user_types.getOrPut(c.a, origin);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.put(c.a, name, typ);
+    }
+
+    fn declareName(c: *Compiler, origin: Text, n: *Node) !DeclName {
+        const raw = n.atom orelse return c.fail(n.*, "expected identifier", .{});
+        const dot = std.mem.indexOfScalar(u8, raw, '.');
+        if (dot == null) {
+            if (!sexpr.identifier(raw)) return c.fail(n.*, "invalid or reserved identifier '{s}'", .{raw});
+            return .{ .text = raw };
+        }
+        const split = dot.?;
+        const owner = raw[0..split];
+        const member = raw[split + 1 ..];
+        if (member.len == 0 or std.mem.indexOfScalar(u8, member, '.') != null or
+            !sexpr.identifier(owner) or !sexpr.identifier(member))
+            return c.fail(n.*, "invalid method name '{s}'", .{raw});
+        if (c.userType(origin, owner)) |declared| switch (declared) {
+            .record => |typ| return .{ .text = raw, .owner = owner, .method_name = member, .method_typ = typ },
+            .enumeration => |et| {
+                for (et.variants) |variant| if (same(variant.name, member))
+                    return c.fail(n.*, "method '{s}' conflicts with enum variant '{s}.{s}'", .{ raw, et.name, member });
+                return .{ .text = raw, .owner = owner, .method_name = member, .method_typ = et.typ };
+            },
+        };
+        if (c.partial) return .{ .text = raw, .owner = owner, .method_name = member, .pending_method = true };
+        return c.fail(n.*, "method owner '{s}' is not a declared type", .{owner});
+    }
+
+    fn methodSet(c: *Compiler, origin: Text, typ: Text) !*MethodSet {
+        const by_type = try c.methods.getOrPut(c.a, origin);
+        if (!by_type.found_existing) by_type.value_ptr.* = .empty;
+        const set = try by_type.value_ptr.getOrPut(c.a, typ);
+        if (!set.found_existing) set.value_ptr.* = .empty;
+        return set.value_ptr;
+    }
+
+    fn findMethod(c: *Compiler, origin: Text, typ: Text, member: Text) ?Text {
+        const by_type = c.methods.getPtr(origin) orelse return null;
+        const set = by_type.getPtr(typ) orelse return null;
+        return set.get(member);
+    }
+
+    fn resolveMethodRef(c: *Compiler, origin: Text, name: Text) ?Text {
+        const split = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+        if (split == 0 or split + 1 == name.len) return null;
+        if (std.mem.indexOfScalar(u8, name[split + 1 ..], '.') != null) return null;
+        const declared = c.userType(origin, name[0..split]) orelse return null;
+        const typ = switch (declared) {
+            .record => |typ| typ,
+            .enumeration => |et| et.typ,
+        };
+        return c.findMethod(origin, typ, name[split + 1 ..]);
+    }
+
+    fn bindMethod(c: *Compiler, n: Node, info: DeclName) !void {
+        const typ = info.method_typ orelse return;
+        const set = try c.methodSet(n.origin, typ);
+        const gop = try set.getOrPut(c.a, info.method_name.?);
+        if (gop.found_existing) {
+            if (!same(gop.value_ptr.*, info.text))
+                return c.fail(n, "duplicate method '{s}' for type '{s}'", .{ info.method_name.?, info.owner });
+        } else gop.value_ptr.* = info.text;
+    }
+
+    fn checkMethodReceiver(c: *Compiler, n: Node, info: DeclName, params: []const Binding, name: Text) !void {
+        const typ = info.method_typ orelse return;
+        if (params.len == 0) return c.fail(n, "method '{s}' requires a receiver parameter", .{name});
+        if (!same(params[0].typ, typ))
+            return c.fail(n, "method '{s}' receiver must have type '{s}'", .{ name, info.owner });
     }
 
     /// 解析 Type.Variant 的所属枚举；用于构造和诊断未知变体。
@@ -533,6 +611,7 @@ const Compiler = struct {
         const name = try c.identifier(n);
         if (c.lookup(name) != null) return c.fail(n.*, "value '{s}' already visible", .{name});
         if (c.isDeclared(n.origin, name)) return c.fail(n.*, "value '{s}' shadows a top-level name", .{name});
+        if (c.userType(n.origin, name) != null) return c.fail(n.*, "value '{s}' shadows a type", .{name});
         try c.locals.append(c.a, .{ .name = name, .typ = typ, .mutable = mutable });
         return name;
     }
@@ -779,6 +858,7 @@ const Compiler = struct {
     }
 
     fn expr(c: *Compiler, n: *Node, expected: ?Text) anyerror!Value {
+        try c.prepareAtom(n);
         const value = try c.infer(n.*, expected);
         if (expected) |typ| if (!c.assignable(value.typ, typ))
             return c.fail(n.*, "expected {s}, got {s}", .{ typ, value.typ });
@@ -788,6 +868,7 @@ const Compiler = struct {
 
     /// 只推断并写回类型，不检查期望类型；用于需要自行判断类型关系的比较操作。
     fn exprNoCheck(c: *Compiler, n: *Node, expected: ?Text) anyerror!Value {
+        try c.prepareAtom(n);
         const value = try c.infer(n.*, expected);
         try c.writeType(n, value.typ);
         return value;
@@ -796,11 +877,31 @@ const Compiler = struct {
     /// 开放函数体的末表达式仍接收期望类型，但允许以声明（unit）收尾；
     /// 其内部表达式继续按普通规则检查。
     fn exprSoft(c: *Compiler, n: *Node, expected: ?Text) anyerror!Value {
+        try c.prepareAtom(n);
         const value = try c.infer(n.*, expected);
         if (expected) |typ| if (!c.assignable(value.typ, typ) and !same(value.typ, "unit"))
             return c.fail(n.*, "expected {s}, got {s}", .{ typ, value.typ });
         try c.writeType(n, value.typ);
         return value;
+    }
+
+    /// 把类型方法名改写为实际函数键，并标记函数值供字节码降级识别。
+    fn prepareAtom(c: *Compiler, n: *Node) !void {
+        const s = n.atom orelse return;
+        if (s.len == 0 or s[0] == '.') return;
+        if (std.ascii.isDigit(s[0]) or s[0] == '-' or s[0] == '+') return;
+        const dot = std.mem.indexOfScalar(u8, s, '.') orelse return;
+        _ = dot;
+        if (c.functions.contains(s)) {
+            n.opcode = 2;
+            return;
+        }
+        if (c.resolveMethodRef(n.origin, s)) |key| {
+            if (c.functions.contains(key)) {
+                n.atom = key;
+                n.opcode = 2;
+            }
+        }
     }
 
     fn scopedExpr(c: *Compiler, n: *Node, expected: ?Text) anyerror!Value {
@@ -1234,16 +1335,24 @@ const Compiler = struct {
         return .{ .typ = if (arithmetic) left.typ else "bool" };
     }
 
+    fn calleeFromSig(c: *Compiler, name: Text, sig: Signature, head_node: *Node) !Callee {
+        _ = head_node;
+        const types = try c.a.alloc(Text, sig.params.len);
+        for (sig.params, 0..) |binding, i| types[i] = binding.typ;
+        return .{ .params = types, .result = sig.result, .effects = sig.effects, .name = name };
+    }
+
     fn callee(c: *Compiler, head_node: *Node) !Callee {
         if (head_node.atom) |name| {
             if (c.lookup(name)) |binding| {
                 const ft = c.fn_types.get(binding.typ) orelse return c.fail(head_node.*, "value '{s}' is not a function", .{name});
                 return .{ .params = ft.params, .result = ft.result, .effects = ft.effects, .name = name };
             }
-            if (c.functions.get(name)) |sig| {
-                const types = try c.a.alloc(Text, sig.params.len);
-                for (sig.params, 0..) |binding, i| types[i] = binding.typ;
-                return .{ .params = types, .result = sig.result, .effects = sig.effects, .name = name };
+            if (c.functions.get(name)) |sig| return c.calleeFromSig(name, sig, head_node);
+            if (c.resolveMethodRef(head_node.origin, name)) |key| {
+                const sig = c.functions.get(key) orelse return c.fail(head_node.*, "unknown method '{s}'", .{name});
+                head_node.atom = key;
+                return c.calleeFromSig(key, sig, head_node);
             }
             return c.fail(head_node.*, "unknown function or value '{s}'", .{name});
         }
@@ -1252,10 +1361,44 @@ const Compiler = struct {
         return .{ .params = ft.params, .result = ft.result, .effects = ft.effects, .name = "" };
     }
 
+    const ReceiverCall = struct { recv: Text, method: Text };
+    fn splitReceiverCall(name: Text) ?ReceiverCall {
+        const dot = std.mem.indexOfScalar(u8, name, '.') orelse return null;
+        if (dot == 0 or dot + 1 == name.len) return null;
+        if (std.mem.indexOfScalar(u8, name[dot + 1 ..], '.') != null) return null;
+        const recv = name[0..dot];
+        const method = name[dot + 1 ..];
+        if (!sexpr.identifier(recv) or !sexpr.identifier(method)) return null;
+        return .{ .recv = recv, .method = method };
+    }
+
     fn apply(c: *Compiler, n: Node) anyerror!Value {
         const p = n.children;
         if (p.len == 0) return .{ .typ = "unit" };
         if (p[0].hole) return .{ .typ = unknown };
+        var implicit_receiver: ?Text = null;
+        if (p[0].atom) |head_name| {
+            if (c.lookup(head_name) == null and !c.functions.contains(head_name) and
+                c.resolveMethodRef(p[0].origin, head_name) == null)
+            {
+                if (splitReceiverCall(head_name)) |rc| {
+                    if (c.lookup(rc.recv)) |binding| {
+                        if (c.findMethod(p[0].origin, binding.typ, rc.method)) |key| {
+                            p[0].atom = key;
+                            p[0].method_receiver = rc.recv;
+                            implicit_receiver = rc.recv;
+                        } else if (c.functions.get(rc.method)) |sig| {
+                            _ = sig;
+                            p[0].atom = rc.method;
+                            p[0].method_receiver = rc.recv;
+                            implicit_receiver = rc.recv;
+                        } else {
+                            return c.fail(p[0], "unknown method '{s}' for type '{s}'", .{ rc.method, binding.typ });
+                        }
+                    }
+                }
+            }
+        }
         const target = c.callee(&p[0]) catch |err| {
             // 部分 AST 里 callee 可能还没写完；保留未知，等检查点再判定。
             if (c.partial and err == error.InvalidSource) {
@@ -1271,6 +1414,7 @@ const Compiler = struct {
             const missing = c.effects.firstMissing(target.effects) orelse "unknown";
             return c.fail(n, "call to '{s}' requires effect {s}", .{ if (target.name.len > 0) target.name else "expression", missing });
         }
+        const recv_offset: usize = if (implicit_receiver != null) 1 else 0;
         if (c.partial) {
             var has_hole = false;
             for (p[1..]) |arg| if (arg.hole) {
@@ -1279,15 +1423,21 @@ const Compiler = struct {
             };
             if (has_hole) {
                 for (p[1..], 0..) |*arg, i| {
-                    _ = try c.scopedExpr(arg, if (i < target.params.len) target.params[i] else null);
+                    const slot = i + recv_offset;
+                    _ = try c.scopedExpr(arg, if (slot < target.params.len) target.params[slot] else null);
                 }
                 c.markUnresolved();
                 return .{ .typ = target.result };
             }
         }
-        if (p.len - 1 != target.params.len)
+        if (p.len - 1 + recv_offset != target.params.len)
             return c.fail(n, "wrong argument count for '{s}'", .{if (target.name.len > 0) target.name else "expression"});
-        for (p[1..], target.params) |*arg, param| _ = try c.scopedExpr(arg, param);
+        if (implicit_receiver) |recv| {
+            const binding = c.lookup(recv).?;
+            if (!c.assignable(binding.typ, target.params[0]))
+                return c.fail(p[0], "expected {s}, got {s}", .{ target.params[0], binding.typ });
+        }
+        for (p[1..], 0..) |*arg, i| _ = try c.scopedExpr(arg, target.params[i + recv_offset]);
         return .{ .typ = target.result };
     }
 
@@ -1302,6 +1452,7 @@ const Compiler = struct {
             if (same(s, "true") or same(s, "false")) return .{ .typ = "bool" };
             if (s.len > 0 and (std.ascii.isDigit(s[0]) or s[0] == '-')) return c.literal(n, expected orelse "");
             if ((s.len > 1 and s[0] == '.') or std.mem.indexOfScalar(u8, s, '.') != null) {
+                if (c.functions.get(s)) |sig| return .{ .typ = sig.fn_type };
                 const tag = try c.resolveTag(n, expected);
                 return .{ .typ = tag.owner };
             }
@@ -1312,7 +1463,10 @@ const Compiler = struct {
         const p = n.children;
         if (p.len == 0) return .{ .typ = "unit" };
         if (p[0].atom) |op| {
-            if (c.enumOwner(n.origin, op)) |et| return c.enumConstruct(n, et, op);
+            if (c.enumOwner(n.origin, op)) |et| {
+                if (!c.functions.contains(op) and c.resolveMethodRef(n.origin, op) == null)
+                    return c.enumConstruct(n, et, op);
+            }
             if (same(op, "if")) return c.ifExpr(n, expected);
             if (same(op, "block")) return c.blockExpr(n, expected);
             if (same(op, "let")) return c.letExpr(n, false);
@@ -1771,6 +1925,58 @@ const Compiler = struct {
         return c.apply(n);
     }
 
+    fn forwardDecl(c: *Compiler, n: Node) !void {
+        const p = n.children;
+        if (c.partial and (p.len < 2 or p[1].hole)) return;
+        if (!tagged(n, "decl") or p.len < 4) {
+            if (c.partial) return;
+            return c.fail(n, "expected forward declaration", .{});
+        }
+        if (c.partial and (p[2].hole or p[3].hole)) return;
+        if (p.len > 5 or (p.len == 5 and !tagged(p[4], "effects"))) {
+            if (c.partial and p.len == 5 and p[4].hole) return;
+            if (c.partial) {
+                // 正在输入的可选 effects 或错误子节点，等闭合后再判定。
+                if (p.len == 5 and tagged(p[4], "effects")) return;
+                return;
+            }
+            return c.fail(n, "forward declaration takes a parameter list, result type and optional effects", .{});
+        }
+        const decl_name = try c.declareName(n.origin, &p[1]);
+        const name = decl_name.text;
+        if (c.functions.get(name)) |existing| {
+            if (existing.defined) return c.fail(p[1], "duplicate function '{s}'", .{name});
+            return c.fail(p[1], "duplicate forward declaration '{s}'", .{name});
+        }
+        if (decl_name.method_typ == null and !decl_name.pending_method) {
+            if (c.error_types.contains(name)) return c.fail(p[1], "name '{s}' is already an error type", .{name});
+            if (c.userType(n.origin, name) != null) return c.fail(p[1], "name '{s}' is already a type", .{name});
+        }
+        if (p[2].atom != null) return c.fail(p[2], "expected parameter list", .{});
+        c.locals.clearRetainingCapacity();
+        for (p[2].children) |*param| {
+            if (param.hole) return;
+            if (param.atom != null or param.children.len != 2) {
+                if (c.partial) return;
+                return c.fail(param.*, "expected (name type) parameter", .{});
+            }
+            if (param.children[0].hole or param.children[1].hole) return;
+            if (same(param.children[0].atom orelse "", name))
+                return c.fail(param.children[0], "parameter '{s}' shadows the function name", .{name});
+            _ = try c.bind(&param.children[0], try c.parseType(&param.children[1]), false);
+        }
+        c.result = try c.parseType(&p[3]);
+        c.effects = if (p.len == 5) try c.parseEffects(p[4]) else .{};
+        const params = try c.a.dupe(Binding, c.locals.items);
+        try c.checkMethodReceiver(p[2], decl_name, params, name);
+        const param_types = try c.a.alloc(Text, params.len);
+        for (params, 0..) |binding, i| param_types[i] = binding.typ;
+        const fn_type = try c.fn_types.intern(c.a, param_types, c.result, c.effects);
+        try c.bindMethod(n, decl_name);
+        try c.functions.put(c.a, name, .{ .params = params, .result = c.result, .effects = c.effects, .fn_type = fn_type, .defined = false });
+        c.locals.clearRetainingCapacity();
+    }
+
     fn function(c: *Compiler, n: Node) !void {
         const p = n.children;
         if (c.partial and (p.len < 2 or p[1].hole)) return;
@@ -1779,10 +1985,15 @@ const Compiler = struct {
             return c.fail(n, "expected function declaration", .{});
         }
         if (c.partial and (p[2].hole or p[3].hole)) return;
-        const name = try c.identifier(&p[1]);
-        if (c.functions.contains(name)) return c.fail(p[1], "duplicate function '{s}'", .{name});
-        if (c.error_types.contains(name)) return c.fail(p[1], "name '{s}' is already an error type", .{name});
-        if (c.userType(n.origin, name) != null) return c.fail(p[1], "name '{s}' is already a type", .{name});
+        const decl_name = try c.declareName(n.origin, &p[1]);
+        const name = decl_name.text;
+        if (c.functions.get(name)) |existing| {
+            if (existing.defined) return c.fail(p[1], "duplicate function '{s}'", .{name});
+        }
+        if (decl_name.method_typ == null and !decl_name.pending_method) {
+            if (c.error_types.contains(name)) return c.fail(p[1], "name '{s}' is already an error type", .{name});
+            if (c.userType(n.origin, name) != null) return c.fail(p[1], "name '{s}' is already a type", .{name});
+        }
         if (p[2].atom != null) return c.fail(p[2], "expected parameter list", .{});
         c.locals.clearRetainingCapacity();
         for (p[2].children) |*param| {
@@ -1800,10 +2011,22 @@ const Compiler = struct {
         const has_effects = p.len > 4 and tagged(p[4], "effects");
         c.effects = if (has_effects) try c.parseEffects(p[4]) else .{};
         const params = try c.a.dupe(Binding, c.locals.items);
+        try c.checkMethodReceiver(p[2], decl_name, params, name);
         const param_types = try c.a.alloc(Text, params.len);
         for (params, 0..) |binding, i| param_types[i] = binding.typ;
         const fn_type = try c.fn_types.intern(c.a, param_types, c.result, c.effects);
-        try c.functions.put(c.a, name, .{ .params = params, .result = c.result, .effects = c.effects, .fn_type = fn_type });
+        try c.bindMethod(n, decl_name);
+        if (c.functions.getPtr(name)) |existing| {
+            if (!same(existing.fn_type, fn_type)) {
+                // 打开中的函数可能还没写 effects 或函数体，等节点闭合或出现后续子节点后再判定。
+                if (!(c.defer_body_check != null and c.defer_body_check == n.offset and p.len == 4))
+                    return c.fail(p[1], "function '{s}' does not match its forward declaration", .{name});
+            } else {
+                existing.* = .{ .params = params, .result = c.result, .effects = c.effects, .fn_type = fn_type };
+            }
+        } else {
+            try c.functions.put(c.a, name, .{ .params = params, .result = c.result, .effects = c.effects, .fn_type = fn_type });
+        }
         if (c.skip_closed_bodies and (c.open_body == null or n.offset != c.open_body.?)) return;
         const body_start: usize = if (has_effects) 5 else 4;
         const deferred = if (c.defer_body_check) |offset| offset == n.offset else false;
@@ -1823,7 +2046,7 @@ const Compiler = struct {
             try c.installBuiltinError();
             return;
         }
-        if (!tagged(n, "module") or n.children.len < 2) return c.fail(n, "expected (module name ...)", .{});
+        if (!tagged(n, "module") or n.children.len < 2) return c.fail(n, "expected ...", .{});
         if (n.children[1].hole) {
             if (!c.partial) return c.fail(n.children[1], "expected identifier", .{});
             try c.installBuiltinError();
@@ -1834,9 +2057,9 @@ const Compiler = struct {
         for (n.children[2..]) |declaration| {
             if (declaration.hole) continue;
             if (tagged(declaration, "errtype")) try c.registerErrorType(declaration);
-            if (!tagged(declaration, "errtype") and !tagged(declaration, "fn") and !tagged(declaration, "type") and !tagged(declaration, "tool")) {
+            if (!tagged(declaration, "errtype") and !tagged(declaration, "fn") and !tagged(declaration, "decl") and !tagged(declaration, "type") and !tagged(declaration, "tool")) {
                 if (c.partial) continue;
-                return c.fail(declaration, "expected fn, errtype, type, tool or import declaration", .{});
+                return c.fail(declaration, "expected fn, decl, errtype, type, tool or import declaration", .{});
             }
         }
         // 错误类型先于用户类型登记，记录字段和枚举载荷才能引用稍后声明的错误类型。
@@ -1844,14 +2067,23 @@ const Compiler = struct {
             if (tagged(declaration, "type")) try c.registerUserType(declaration);
         }
         for (n.children[2..]) |declaration| {
-            if (declaration.hole or !tagged(declaration, "fn") or declaration.children.len < 2) continue;
+            if (declaration.hole or !(tagged(declaration, "fn") or tagged(declaration, "decl")) or declaration.children.len < 2) continue;
             if (declaration.children[1].hole) continue;
             const name = declaration.children[1].atom orelse continue;
             if (sexpr.identifier(name)) try c.declare(declaration.origin, name);
         }
         try c.validateErrorTypes();
         for (n.children[2..]) |declaration| {
+            if (tagged(declaration, "decl")) try c.forwardDecl(declaration);
             if (tagged(declaration, "fn")) try c.function(declaration);
+        }
+        if (!c.partial) {
+            for (n.children[2..]) |declaration| {
+                if (!tagged(declaration, "decl") or declaration.children.len < 2) continue;
+                const name = declaration.children[1].atom orelse continue;
+                const sig = c.functions.get(name) orelse continue;
+                if (!sig.defined) return c.fail(declaration, "forward declaration '{s}' has no definition", .{name});
+            }
         }
         for (n.children[2..]) |declaration| {
             if (tagged(declaration, "tool")) try c.registerTool(declaration);
@@ -1871,11 +2103,19 @@ pub fn validateSource(a: Allocator, source: Text, diag: *Text) anyerror!void {
     defer arena.deinit();
     var detail: Text = "";
     diag.* = "";
-    const root = sexpr.parse(arena.allocator(), source, &detail) catch |err| {
+    const aa = arena.allocator();
+    const forms = sexpr.parseSequence(aa, "", source, &detail) catch |err| {
         diag.* = try a.dupe(u8, detail);
         return err;
     };
-    try validateTree(arena.allocator(), root, diag);
+    for (forms) |form| if (tagged(form, "module"))
+        return error.InvalidSource;
+    const children = try aa.alloc(Node, forms.len + 2);
+    children[0] = .{ .atom = "module", .children = &.{}, .offset = 0 };
+    children[1] = .{ .atom = "m", .children = &.{}, .offset = 0 };
+    for (forms, 2..) |form, i| children[i] = form;
+    const root: Node = .{ .atom = null, .children = children, .offset = 0 };
+    try validateTree(aa, root, diag);
 }
 
 /// 验证 AST，并把规范化类型名写回表达式节点。
@@ -2005,14 +2245,14 @@ fn snapshot(c: *Compiler) !Snapshot {
 test "typed validation checks all match arms and releases scratch allocations on failure" {
     const a = std.testing.allocator;
     const invalid = [_]Text{
-        "(module m (fn f () i32 (if true (return 1) (return false))))",
-        "(module m (fn f ((r (result i32))) i32 (match r (ok x (return x)) (err e))))",
-        "(module m (fn f ((r (result i32))) i32 (match r (ok x x) (err e (return x)))))",
-        "(module m (fn f () i32 (g)) (fn g () i32 0))",
-        "(module m (fn f () u64 18446744073709551616))",
-        "(module m (fn f () bool (< 1 (int u8 2))))",
-        "(module m (fn g () bool (effects file.read) true) (fn f () bool (g)))",
-        "(module m (fn r () i32 (effects file.read) 0) (fn apply ((f (fn () i32))) i32 (f)) (fn main () i32 (apply r)))",
+        "(fn f () i32 (if true (return 1) (return false)))",
+        "(fn f ((r (result i32))) i32 (match r (ok x (return x)) (err e)))",
+        "(fn f ((r (result i32))) i32 (match r (ok x x) (err e (return x))))",
+        "(fn f () i32 (g)) (fn g () i32 0)",
+        "(fn f () u64 18446744073709551616)",
+        "(fn f () bool (< 1 (int u8 2)))",
+        "(fn g () bool (effects file.read) true) (fn f () bool (g))",
+        "(fn r () i32 (effects file.read) 0) (fn apply ((f (fn () i32))) i32 (f)) (fn main () i32 (apply r))",
     };
     for (invalid) |source| {
         var diag: Text = "";
@@ -2024,43 +2264,43 @@ test "typed validation checks all match arms and releases scratch allocations on
 test "named error types compose direct members and keep tags namespaced" {
     const a = std.testing.allocator;
     const valid = [_]Text{
-        "(module m (errtype A X) (fn f () (result i32 A) (ok 1)))",
-        "(module m (errtype B X) (errtype A (includes B) Y) (fn g () (result i32 B) (err .X)) (fn f () (result i32 A) (let x i32 (try (g))) (ok x)))",
-        "(module m (errtype B X) (errtype A (includes B)) (fn f ((e A)) bool (= e B.X)))",
-        "(module m (errtype B X) (errtype A (includes B)) (fn f ((e A)) bool (= e .X)))",
-        "(module m (errtype B X) (errtype A (includes B)) (fn f () (result i32 A) (err B.X)))",
-        "(module m (errtype A (includes Error)) (fn f () (result i32 A) (err .Io)))",
-        "(module m (errtype A (includes Error)) (fn f ((e A)) bool (= e .Io)))",
-        "(module m (errtype A (includes Error)) (fn f ((e A)) bool (= e Error.Denied)))",
-        "(module m (errtype A (includes Error)) (fn g () (result i32 Error) (err .Io)) (fn f () (result i32 A) (let x i32 (try (g))) (ok x)))",
-        "(module m (errtype A X) (fn f () (result i32 A) (err .X)))",
-        "(module m (errtype A X) (fn f () A A.X))",
-        "(module m (errtype A X) (fn f () A .X))",
-        "(module m (errtype A X) (fn X () i32 2) (fn g () i32 (X)))",
-        "(module m (errtype A X) (fn g () i32 (let X i32 2) X))",
+        "(errtype A X) (fn f () (result i32 A) (ok 1))",
+        "(errtype B X) (errtype A (includes B) Y) (fn g () (result i32 B) (err .X)) (fn f () (result i32 A) (let x i32 (try (g))) (ok x))",
+        "(errtype B X) (errtype A (includes B)) (fn f ((e A)) bool (= e B.X))",
+        "(errtype B X) (errtype A (includes B)) (fn f ((e A)) bool (= e .X))",
+        "(errtype B X) (errtype A (includes B)) (fn f () (result i32 A) (err B.X))",
+        "(errtype A (includes Error)) (fn f () (result i32 A) (err .Io))",
+        "(errtype A (includes Error)) (fn f ((e A)) bool (= e .Io))",
+        "(errtype A (includes Error)) (fn f ((e A)) bool (= e Error.Denied))",
+        "(errtype A (includes Error)) (fn g () (result i32 Error) (err .Io)) (fn f () (result i32 A) (let x i32 (try (g))) (ok x))",
+        "(errtype A X) (fn f () (result i32 A) (err .X))",
+        "(errtype A X) (fn f () A A.X)",
+        "(errtype A X) (fn f () A .X)",
+        "(errtype A X) (fn X () i32 2) (fn g () i32 (X))",
+        "(errtype A X) (fn g () i32 (let X i32 2) X)",
     };
     for (valid) |source| {
         var diag: Text = "";
         try validateSource(a, source, &diag);
     }
     const invalid = [_]Text{
-        "(module m (errtype A))",
-        "(module m (errtype A X X))",
-        "(module m (errtype A (includes B)))",
-        "(module m (errtype A (includes B)) (errtype B (includes A)))",
-        "(module m (errtype A (includes Error)) (errtype B (includes A)) (fn g () (result i32 Error) (err .Io)) (fn f () (result i32 B) (try (g))))",
-        "(module m (errtype A (includes Error)) (fn f () (result i32 A) (err .Nope)))",
-        "(module m (errtype B X) (errtype A (includes B) X) (errtype C X) (errtype D (includes B) (includes C)) (fn f () (result i32 D) (err .X)))",
-        "(module m (errtype B X) (errtype A (includes B)) (fn g () (result i32 B) (err .X)) (fn f () (result i32 A) (g)))",
-        "(module m (errtype B X) (errtype C Y) (errtype A (includes B)) (fn g () (result i32 C) (err .Y)) (fn f () (result i32 A) (try (g))))",
-        "(module m (errtype A X) (errtype B X) (fn f () (result i32 A) (err B.X)))",
-        "(module m (errtype A X) (fn f () (result i32 A) (err X)))",
-        "(module m (errtype B X) (errtype A (includes B)) (fn f () A A.X))",
-        "(module m (errtype A X) (fn A () i32 0))",
-        "(module m (fn f () i32 1) (fn g () i32 (let f i32 2) f))",
-        "(module m (errtype A X) (fn g () i32 (let A i32 2) A))",
-        "(module m (fn g () i32 (let later i32 2) later) (fn later () i32 1))",
-        "(module m (fn g ((later i32)) i32 later) (fn later () i32 1))",
+        "(errtype A)",
+        "(errtype A X X)",
+        "(errtype A (includes B))",
+        "(errtype A (includes B)) (errtype B (includes A))",
+        "(errtype A (includes Error)) (errtype B (includes A)) (fn g () (result i32 Error) (err .Io)) (fn f () (result i32 B) (try (g)))",
+        "(errtype A (includes Error)) (fn f () (result i32 A) (err .Nope))",
+        "(errtype B X) (errtype A (includes B) X) (errtype C X) (errtype D (includes B) (includes C)) (fn f () (result i32 D) (err .X))",
+        "(errtype B X) (errtype A (includes B)) (fn g () (result i32 B) (err .X)) (fn f () (result i32 A) (g))",
+        "(errtype B X) (errtype C Y) (errtype A (includes B)) (fn g () (result i32 C) (err .Y)) (fn f () (result i32 A) (try (g)))",
+        "(errtype A X) (errtype B X) (fn f () (result i32 A) (err B.X))",
+        "(errtype A X) (fn f () (result i32 A) (err X))",
+        "(errtype B X) (errtype A (includes B)) (fn f () A A.X)",
+        "(errtype A X) (fn A () i32 0)",
+        "(fn f () i32 1) (fn g () i32 (let f i32 2) f)",
+        "(errtype A X) (fn g () i32 (let A i32 2) A)",
+        "(fn g () i32 (let later i32 2) later) (fn later () i32 1)",
+        "(fn g ((later i32)) i32 later) (fn later () i32 1)",
     };
     for (invalid) |source| {
         var diag: Text = "";
@@ -2072,17 +2312,17 @@ test "named error types compose direct members and keep tags namespaced" {
 test "logical operators require bool operands" {
     const a = std.testing.allocator;
     const valid = [_]Text{
-        "(module m (fn main () i32 (if (and true (not false)) 0 1)))",
-        "(module m (fn main () i32 (if (or false (= (int i32 1) (int i32 1))) 0 1)))",
+        "(fn main () i32 (if (and true (not false)) 0 1))",
+        "(fn main () i32 (if (or false (= (int i32 1) (int i32 1))) 0 1))",
     };
     for (valid) |source| {
         var diag: Text = "";
         try validateSource(a, source, &diag);
     }
     const invalid = [_]Text{
-        "(module m (fn main () i32 (if (and true (int i32 1)) 0 1)))",
-        "(module m (fn main () i32 (if (or (int i32 0) false) 0 1)))",
-        "(module m (fn main () i32 (if (not (int i32 1)) 0 1)))",
+        "(fn main () i32 (if (and true (int i32 1)) 0 1))",
+        "(fn main () i32 (if (or (int i32 0) false) 0 1))",
+        "(fn main () i32 (if (not (int i32 1)) 0 1))",
     };
     for (invalid) |source| {
         var diag: Text = "";
@@ -2094,18 +2334,18 @@ test "logical operators require bool operands" {
 test "bitwise operators require integer operands of one type" {
     const a = std.testing.allocator;
     const valid = [_]Text{
-        "(module m (fn main () i32 (let v u8 (& (int u8 12) (int u8 10))) 0))",
-        "(module m (fn main () i32 (let v i8 (>> (int i8 -8) (int i8 2))) 0))",
-        "(module m (fn main () i32 (let v u64 (<< (int u64 1) (int u64 3))) 0))",
+        "(fn main () i32 (let v u8 (& (int u8 12) (int u8 10))) 0)",
+        "(fn main () i32 (let v i8 (>> (int i8 -8) (int i8 2))) 0)",
+        "(fn main () i32 (let v u64 (<< (int u64 1) (int u64 3))) 0)",
     };
     for (valid) |source| {
         var diag: Text = "";
         try validateSource(a, source, &diag);
     }
     const invalid = [_]Text{
-        "(module m (fn main () i32 (let v f64 (& (float f64 1) (float f64 2))) 0))",
-        "(module m (fn main () i32 (let v u8 (& (int u8 1) (int u16 2))) 0))",
-        "(module m (fn main () i32 (let v i8 (<< (int i8 1) (int u8 2))) 0))",
+        "(fn main () i32 (let v f64 (& (float f64 1) (float f64 2))) 0)",
+        "(fn main () i32 (let v u8 (& (int u8 1) (int u16 2))) 0)",
+        "(fn main () i32 (let v i8 (<< (int i8 1) (int u8 2))) 0)",
     };
     for (invalid) |source| {
         var diag: Text = "";
@@ -2117,60 +2357,60 @@ test "bitwise operators require integer operands of one type" {
 test "host operations require their declared effects" {
     const a = std.testing.allocator;
     const valid = [_]Text{
-        "(module m (fn main () i32 (effects io.write env.read) (let a (result unit) (write_out \"x\")) (let b (result unit) (write_err \"y\")) (let c (slice string) (host_args)) (let d (result string Error) (host_env \"HOME\")) 0))",
-        "(module m (fn main () i32 (effects io.write) (match (write_out \"x\") (ok u 0) (err e 1))))",
-        "(module m (fn main () i32 (effects io.read) (let c IoReadCap (stdin_cap)) 0))",
-        "(module m (fn main ((c IoReadCap)) i32 (effects io.read) (let b (result u8) (read_byte c)) 0))",
-        "(module m (fn main () i32 (effects clock.read random.read) (let a (result u64) (clock_mono_ns)) (let b (result u64) (clock_wall_ns)) (let c (result u64) (random_u64)) 0))",
-        "(module m (fn main () i32 (effects file.read file.write) (let a (result string) (fs_read_text \"a\")) (let b (result (slice u8)) (fs_read_bytes \"a\")) (let c (result unit) (fs_write \"a\" \"x\")) (let d (result unit) (fs_append \"a\" \"y\")) (let e (result unit) (fs_remove \"a\")) (let f (result unit) (fs_rename \"a\" \"b\")) (let g (result (slice string)) (fs_list \".\")) (let h (result string) (fs_cwd)) (let i (result bool) (fs_exists \"a\")) (let j (result unit) (fs_mkdir \"d\")) (let k (result (record (is_dir bool) (is_file bool) (size u64))) (fs_stat \"d\")) 0))",
-        "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" (array_of string \"x\"))) 0))",
-        "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run_with \"/bin/cat\" (array_of string) (record_of ((cwd string \"\") (stdin string \"x\") (env (slice string) (array_of string)))))) 0))",
-        "(module m (fn main () i32 (effects process.exec) (let h (result ProcHandle) (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string)))))) 0))",
-        "(module m (fn main () i32 (effects process.exec) (match (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string))))) (ok h (block (let a (result (slice u8)) (proc_read_out h (int usize 4))) (let b (result (slice u8)) (proc_read_err h (int usize 4))) (let c (result unit) (proc_write_in h \"x\")) (let d (result (record (code i32) (signal i32))) (proc_wait h)) (let e (result unit) (proc_kill h)) (let f (result unit) (proc_close h)) 0)) (err e 1))))",
-        "(module m (fn main () i32 (effects net.connect) (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 1))) (let d (result (slice string)) (net_dns \"127.0.0.1\")) 0))",
-        "(module m (fn main () i32 (effects net.connect) (match (net_connect \"127.0.0.1\" (int u16 1)) (ok c (block (let u (result unit) (net_write c \"x\")) 0)) (err e 1))))",
-        "(module m (fn main () i32 (effects net.listen) (match (net_listen \"127.0.0.1\" (int u16 0)) (ok l (block (let a (result NetConn) (net_accept l)) 0)) (err e 1))))",
+        "(fn main () i32 (effects io.write env.read) (let a (result unit) (write_out \"x\")) (let b (result unit) (write_err \"y\")) (let c (slice string) (host_args)) (let d (result string Error) (host_env \"HOME\")) 0)",
+        "(fn main () i32 (effects io.write) (match (write_out \"x\") (ok u 0) (err e 1)))",
+        "(fn main () i32 (effects io.read) (let c IoReadCap (stdin_cap)) 0)",
+        "(fn main ((c IoReadCap)) i32 (effects io.read) (let b (result u8) (read_byte c)) 0)",
+        "(fn main () i32 (effects clock.read random.read) (let a (result u64) (clock_mono_ns)) (let b (result u64) (clock_wall_ns)) (let c (result u64) (random_u64)) 0)",
+        "(fn main () i32 (effects file.read file.write) (let a (result string) (fs_read_text \"a\")) (let b (result (slice u8)) (fs_read_bytes \"a\")) (let c (result unit) (fs_write \"a\" \"x\")) (let d (result unit) (fs_append \"a\" \"y\")) (let e (result unit) (fs_remove \"a\")) (let f (result unit) (fs_rename \"a\" \"b\")) (let g (result (slice string)) (fs_list \".\")) (let h (result string) (fs_cwd)) (let i (result bool) (fs_exists \"a\")) (let j (result unit) (fs_mkdir \"d\")) (let k (result (record (is_dir bool) (is_file bool) (size u64))) (fs_stat \"d\")) 0)",
+        "(fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" (array_of string \"x\"))) 0)",
+        "(fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run_with \"/bin/cat\" (array_of string) (record_of ((cwd string \"\") (stdin string \"x\") (env (slice string) (array_of string)))))) 0)",
+        "(fn main () i32 (effects process.exec) (let h (result ProcHandle) (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string)))))) 0)",
+        "(fn main () i32 (effects process.exec) (match (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string))))) (ok h (block (let a (result (slice u8)) (proc_read_out h (int usize 4))) (let b (result (slice u8)) (proc_read_err h (int usize 4))) (let c (result unit) (proc_write_in h \"x\")) (let d (result (record (code i32) (signal i32))) (proc_wait h)) (let e (result unit) (proc_kill h)) (let f (result unit) (proc_close h)) 0)) (err e 1)))",
+        "(fn main () i32 (effects net.connect) (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 1))) (let d (result (slice string)) (net_dns \"127.0.0.1\")) 0)",
+        "(fn main () i32 (effects net.connect) (match (net_connect \"127.0.0.1\" (int u16 1)) (ok c (block (let u (result unit) (net_write c \"x\")) 0)) (err e 1)))",
+        "(fn main () i32 (effects net.listen) (match (net_listen \"127.0.0.1\" (int u16 0)) (ok l (block (let a (result NetConn) (net_accept l)) 0)) (err e 1)))",
     };
     for (valid) |source| {
         var diag: Text = "";
         try validateSource(a, source, &diag);
     }
     const invalid = [_]Text{
-        "(module m (fn main () i32 (write_out \"x\")))",
-        "(module m (fn main () i32 (write_err \"x\")))",
-        "(module m (fn main () i32 (let c (slice string) (host_args)) 0))",
-        "(module m (fn main () i32 (let d (result string Error) (host_env \"HOME\")) 0))",
-        "(module m (fn main () i32 (effects io.write io.write) 0))",
-        "(module m (fn main () i32 (effects stdout.write) 0))",
-        "(module m (fn main () i32 (let c IoReadCap (stdin_cap)) 0))",
-        "(module m (fn main () i32 (effects file.read) (let c IoReadCap (stdin_cap)) 0))",
-        "(module m (fn main ((c IoReadCap)) i32 (effects file.read) (let b (result u8) (read_byte c)) 0))",
-        "(module m (fn main () i32 (let a (result u64) (clock_mono_ns)) 0))",
-        "(module m (fn main () i32 (let a (result u64) (clock_wall_ns)) 0))",
-        "(module m (fn main () i32 (let a (result u64) (random_u64)) 0))",
-        "(module m (fn main () i32 (let a (result string) (fs_read_text \"a\")) 0))",
-        "(module m (fn main () i32 (let a (result (slice u8)) (fs_read_bytes \"a\")) 0))",
-        "(module m (fn main () i32 (let a (result unit) (fs_write \"a\" \"x\")) 0))",
-        "(module m (fn main () i32 (let a (result unit) (fs_append \"a\" \"x\")) 0))",
-        "(module m (fn main () i32 (let a (result unit) (fs_remove \"a\")) 0))",
-        "(module m (fn main () i32 (let a (result unit) (fs_rename \"a\" \"b\")) 0))",
-        "(module m (fn main () i32 (let a (result (slice string)) (fs_list \".\")) 0))",
-        "(module m (fn main () i32 (let a (result string) (fs_cwd)) 0))",
-        "(module m (fn main () i32 (let a (result bool) (fs_exists \"a\")) 0))",
-        "(module m (fn main () i32 (let a (result unit) (fs_mkdir \"d\")) 0))",
-        "(module m (fn main () i32 (let a (result (record (is_dir bool) (is_file bool) (size u64))) (fs_stat \"d\")) 0))",
-        "(module m (fn main () i32 (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" (array_of string))) 0))",
-        "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" true)) 0))",
-        "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run_with \"/bin/echo\" (array_of string) (record_of ((cwd i32 0) (env (slice string) (array_of string)) (stdin string \"\"))))) 0))",
-        "(module m (fn main () i32 (let h (result ProcHandle) (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string)))))) 0))",
-        "(module m (fn main () i32 (effects process.exec) (let a (result (slice u8)) (proc_read_out \"x\" (int usize 4))) 0))",
-        "(module m (fn main () i32 (effects process.exec) (let a (result unit) (proc_write_in \"x\" \"y\")) 0))",
-        "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32))) (proc_wait \"x\")) 0))",
-        "(module m (fn main () i32 (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 1))) 0))",
-        "(module m (fn main () i32 (let l (result NetListener) (net_listen \"127.0.0.1\" (int u16 0))) 0))",
-        "(module m (fn main () i32 (effects net.connect) (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 70000))) 0))",
-        "(module m (fn main () i32 (effects net.connect) (let c (result NetConn) (net_connect \"127.0.0.1\" \"1\")) 0))",
-        "(module m (fn main () i32 (effects net.listen) (let a (result NetConn) (net_accept (net_listen \"127.0.0.1\" (int u16 0)))) 0))",
+        "(fn main () i32 (write_out \"x\"))",
+        "(fn main () i32 (write_err \"x\"))",
+        "(fn main () i32 (let c (slice string) (host_args)) 0)",
+        "(fn main () i32 (let d (result string Error) (host_env \"HOME\")) 0)",
+        "(fn main () i32 (effects io.write io.write) 0)",
+        "(fn main () i32 (effects stdout.write) 0)",
+        "(fn main () i32 (let c IoReadCap (stdin_cap)) 0)",
+        "(fn main () i32 (effects file.read) (let c IoReadCap (stdin_cap)) 0)",
+        "(fn main ((c IoReadCap)) i32 (effects file.read) (let b (result u8) (read_byte c)) 0)",
+        "(fn main () i32 (let a (result u64) (clock_mono_ns)) 0)",
+        "(fn main () i32 (let a (result u64) (clock_wall_ns)) 0)",
+        "(fn main () i32 (let a (result u64) (random_u64)) 0)",
+        "(fn main () i32 (let a (result string) (fs_read_text \"a\")) 0)",
+        "(fn main () i32 (let a (result (slice u8)) (fs_read_bytes \"a\")) 0)",
+        "(fn main () i32 (let a (result unit) (fs_write \"a\" \"x\")) 0)",
+        "(fn main () i32 (let a (result unit) (fs_append \"a\" \"x\")) 0)",
+        "(fn main () i32 (let a (result unit) (fs_remove \"a\")) 0)",
+        "(fn main () i32 (let a (result unit) (fs_rename \"a\" \"b\")) 0)",
+        "(fn main () i32 (let a (result (slice string)) (fs_list \".\")) 0)",
+        "(fn main () i32 (let a (result string) (fs_cwd)) 0)",
+        "(fn main () i32 (let a (result bool) (fs_exists \"a\")) 0)",
+        "(fn main () i32 (let a (result unit) (fs_mkdir \"d\")) 0)",
+        "(fn main () i32 (let a (result (record (is_dir bool) (is_file bool) (size u64))) (fs_stat \"d\")) 0)",
+        "(fn main () i32 (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" (array_of string))) 0)",
+        "(fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" true)) 0)",
+        "(fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run_with \"/bin/echo\" (array_of string) (record_of ((cwd i32 0) (env (slice string) (array_of string)) (stdin string \"\"))))) 0)",
+        "(fn main () i32 (let h (result ProcHandle) (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string)))))) 0)",
+        "(fn main () i32 (effects process.exec) (let a (result (slice u8)) (proc_read_out \"x\" (int usize 4))) 0)",
+        "(fn main () i32 (effects process.exec) (let a (result unit) (proc_write_in \"x\" \"y\")) 0)",
+        "(fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32))) (proc_wait \"x\")) 0)",
+        "(fn main () i32 (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 1))) 0)",
+        "(fn main () i32 (let l (result NetListener) (net_listen \"127.0.0.1\" (int u16 0))) 0)",
+        "(fn main () i32 (effects net.connect) (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 70000))) 0)",
+        "(fn main () i32 (effects net.connect) (let c (result NetConn) (net_connect \"127.0.0.1\" \"1\")) 0)",
+        "(fn main () i32 (effects net.listen) (let a (result NetConn) (net_accept (net_listen \"127.0.0.1\" (int u16 0)))) 0)",
     };
     for (invalid) |source| {
         var diag: Text = "";
@@ -2202,7 +2442,7 @@ test "data types reject invalid dimensions, fields, and operands" {
         .{ "i32", "(field (record_of ((é i32 0))) é)" },
         .{ "i32", "(field (record_of ((+ i32 0))) +)" },
     }) |example| {
-        const program = try std.fmt.allocPrint(a, "(module demo (fn run () {s} {s}))", .{ example[0], example[1] });
+        const program = try std.fmt.allocPrint(a, "(fn run () {s} {s})", .{ example[0], example[1] });
         var diag: Text = "";
         try std.testing.expectError(error.InvalidSource, validateSource(a, program, &diag));
         try std.testing.expect(diag.len > 0);
@@ -2212,40 +2452,99 @@ test "data types reject invalid dimensions, fields, and operands" {
 test "data layer forms check element and scalar types" {
     const a = std.testing.allocator;
     const valid = [_]Text{
-        "(module m (fn f () i32 (let v (vec i32) (vec_new i32)) (vec_push v 1) (vec_set v (int usize 0) 2) (match (vec_pop v) (ok x x) (err e 0))))",
-        "(module m (fn f () i32 (let v (vec string) (vec_of string \"a\")) (vec_clear v) (if (= (len v) (int usize 0)) 1 0)))",
-        "(module m (fn f () (vec (vec i32)) (vec_of (vec i32) (vec_new i32))))",
-        "(module m (fn f () string (let b StringBuilder (sb_new)) (sb_append b \"x\") (sb_append_byte b (int u8 65)) (if (= (sb_len b) (int usize 2)) (sb_build b) \"\")))",
-        "(module m (fn f () string (format \"{} {:x} {:.2}\" (int i32 1) (int i32 255) (float f64 1.5))))",
-        "(module m (fn f () string (text_join \"-\" (array_of string \"a\" \"b\"))))",
-        "(module m (fn f () string (to_string (int i64 7))))",
-        "(module m (fn f () string (json_serialize (json_object \"k\" (json_of_int (int i64 7)) \"a\" (json_array (json_null) (json_of_bool true))))))",
-        "(module m (fn f () bool (match (json_parse \"null\") (ok v (match (json_validate \"{}\" v) (ok u true) (err e false))) (err e false))))",
-        "(module m (fn f () i64 (match (json_as_int (json_of_int (int i64 1))) (ok n n) (err e 0))))",
+        "(fn f () i32 (let v (vec i32) (vec_new i32)) (vec_push v 1) (vec_set v (int usize 0) 2) (match (vec_pop v) (ok x x) (err e 0)))",
+        "(fn f () i32 (let v (vec string) (vec_of string \"a\")) (vec_clear v) (if (= (len v) (int usize 0)) 1 0))",
+        "(fn f () (vec (vec i32)) (vec_of (vec i32) (vec_new i32)))",
+        "(fn f () string (let b StringBuilder (sb_new)) (sb_append b \"x\") (sb_append_byte b (int u8 65)) (if (= (sb_len b) (int usize 2)) (sb_build b) \"\"))",
+        "(fn f () string (format \"{} {:x} {:.2}\" (int i32 1) (int i32 255) (float f64 1.5)))",
+        "(fn f () string (text_join \"-\" (array_of string \"a\" \"b\")))",
+        "(fn f () string (to_string (int i64 7)))",
+        "(fn f () string (json_serialize (json_object \"k\" (json_of_int (int i64 7)) \"a\" (json_array (json_null) (json_of_bool true)))))",
+        "(fn f () bool (match (json_parse \"null\") (ok v (match (json_validate \"{}\" v) (ok u true) (err e false))) (err e false)))",
+        "(fn f () i64 (match (json_as_int (json_of_int (int i64 1))) (ok n n) (err e 0)))",
     };
     for (valid) |source| {
         var diag: Text = "";
         try validateSource(a, source, &diag);
     }
     const invalid = [_]Text{
-        "(module m (fn f () unit (vec_push 1 2)))",
-        "(module m (fn f () unit (vec_pop 1)))",
-        "(module m (fn f () unit (let v (vec i32) (vec_new i32)) (vec_set v true 1)))",
-        "(module m (fn f () unit (let v (vec i32) (vec_new i32)) (vec_set v (int usize 0) true)))",
-        "(module m (fn f () unit (let b StringBuilder (sb_new)) (sb_append b (int i32 1))))",
-        "(module m (fn f () unit (let b StringBuilder (sb_new)) (sb_append_byte b (int i32 300))))",
-        "(module m (fn f () string (format \"{}\" (array_of i32 1))))",
-        "(module m (fn f () string (text_join \",\" (array_of i32 1))))",
-        "(module m (fn f () bool (match (json_get (json_null) (int i32 1)) (ok x true) (err e false))))",
-        "(module m (fn f () bool (match (json_validate (int i32 1) (json_null)) (ok u true) (err e false))))",
-        "(module m (fn f () Json (json_of_int (float f64 1.0))))",
-        "(module m (fn f () Json (json_object \"k\")))",
-        "(module m (fn f () Json (json_object \"k\" (json_null) \"j\")))",
-        "(module m (fn f () string (json_serialize \"x\")))",
+        "(fn f () unit (vec_push 1 2))",
+        "(fn f () unit (vec_pop 1))",
+        "(fn f () unit (let v (vec i32) (vec_new i32)) (vec_set v true 1))",
+        "(fn f () unit (let v (vec i32) (vec_new i32)) (vec_set v (int usize 0) true))",
+        "(fn f () unit (let b StringBuilder (sb_new)) (sb_append b (int i32 1)))",
+        "(fn f () unit (let b StringBuilder (sb_new)) (sb_append_byte b (int i32 300)))",
+        "(fn f () string (format \"{}\" (array_of i32 1)))",
+        "(fn f () string (text_join \",\" (array_of i32 1)))",
+        "(fn f () bool (match (json_get (json_null) (int i32 1)) (ok x true) (err e false)))",
+        "(fn f () bool (match (json_validate (int i32 1) (json_null)) (ok u true) (err e false)))",
+        "(fn f () Json (json_of_int (float f64 1.0)))",
+        "(fn f () Json (json_object \"k\"))",
+        "(fn f () Json (json_object \"k\" (json_null) \"j\"))",
+        "(fn f () string (json_serialize \"x\"))",
     };
     for (invalid) |source| {
         var diag: Text = "";
         try std.testing.expectError(error.InvalidSource, validateSource(a, source, &diag));
         try std.testing.expect(diag.len > 0);
+    }
+}
+
+test "forward declarations allow mutual calls and must match their definitions" {
+    const a = std.testing.allocator;
+    const valid = [_]Text{
+        "(decl is_even ((n i32)) bool) (fn is_odd ((n i32)) bool (if (= n 0) false (is_even (- n 1)))) (fn is_even ((n i32)) bool (if (= n 0) true (is_odd (- n 1)))) (fn start () i32 (if (is_even (int i32 4)) 0 1))",
+        "(decl add ((left i32)) i32) (fn add ((value i32)) i32 value) (fn start () i32 (add 1))",
+        "(decl report () unit (effects io.write)) (fn run () i32 (effects io.write) (report) 0) (fn report () unit (effects io.write) (match (write_out \"x\") (ok u ()) (err e ())))",
+        "(decl ping () i32) (fn apply ((f (fn () i32))) i32 (f)) (fn call () i32 (apply ping)) (fn ping () i32 7)",
+    };
+    for (valid) |source| {
+        var diag: Text = "";
+        try validateSource(a, source, &diag);
+    }
+    const invalid = [_]Text{
+        "(decl f () i32) (fn g () i32 0)",
+        "(decl f () i32) (decl f () i32) (fn f () i32 0)",
+        "(fn f () i32 0) (decl f () i32)",
+        "(decl f ((x i32)) i32) (fn f ((x u32)) i32 0)",
+        "(decl f () i32) (fn f () u32 0)",
+        "(decl f () i32 (effects io.write)) (fn f () i32 0)",
+        "(decl f () i32) (fn f () i32 (effects io.write) 0)",
+        "(fn g () i32 (f)) (decl f () i32) (fn f () i32 0)",
+        "(decl f () i32 0) (fn f () i32 0)",
+        "(decl f () i32) (fn g () i32 (let f i32 1) 0) (fn f () i32 0)",
+    };
+    for (invalid) |source| {
+        var diag: Text = "";
+        try std.testing.expectError(error.InvalidSource, validateSource(a, source, &diag));
+        try std.testing.expect(diag.len != 0);
+    }
+}
+
+test "type methods are module-local functions with explicit receivers" {
+    const a = std.testing.allocator;
+    const valid = [_]Text{
+        "(type Point (record (x i32))) (fn Point.get ((self Point)) i32 (field self x)) (fn use ((p Point)) i32 (p.get)) (fn start () i32 (use (record_of ((x i32 3)))))",
+        "(type Color (enum Red Blue)) (fn Color.code ((self Color)) i32 (match self (Red 1) (Blue 2))) (fn start () i32 (Color.code (Color.Red)))",
+        "(type Point (record (x i32))) (decl Point.tick ((self Point)) Point) (fn Point.step ((self Point)) Point (Point.tick self)) (fn Point.tick ((self Point)) Point self) (fn start () i32 0)",
+        "(type Point (record (x i32))) (fn Point.get ((self Point)) i32 (field self x)) (fn use ((f (fn (Point) i32)) (p Point)) i32 (f p)) (fn start () i32 (use Point.get (record_of ((x i32 1)))))",
+    };
+    for (valid) |source| {
+        var diag: Text = "";
+        try validateSource(a, source, &diag);
+    }
+    const invalid = [_]Text{
+        "(type A (record (x i32))) (type B (record (x i32))) (fn A.f ((self A)) i32 1) (fn B.f ((self B)) i32 2)",
+        "(type C (enum Red)) (fn C.Red ((self C)) i32 0)",
+        "(type P (record (x i32))) (fn P.f () i32 0)",
+        "(type P (record (x i32))) (type Q (record (y i32))) (fn P.f ((self Q)) i32 0)",
+        "(type P (record (x i32))) (decl P.f ((self P)) i32) (fn P.f ((self P)) i64 0)",
+        "(type P (record (x i32))) (fn P.f ((self P)) i32 0) (tool P.f \"x\")",
+        "(fn Missing.f ((self Missing)) i32 0)",
+    };
+    for (invalid) |source| {
+        var diag: Text = "";
+        try std.testing.expectError(error.InvalidSource, validateSource(a, source, &diag));
+        try std.testing.expect(diag.len != 0);
     }
 }

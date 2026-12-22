@@ -1321,7 +1321,7 @@ fn run(init: std.process.Init) !u8 {
     return @truncate(@as(u32, @bitCast(result)));
 }
 
-/// 脚本源整体可读时一次性校验；模块源返回 false，交给增量校验器。
+/// 带 effects 首部或尾随表达式的源整体可读时一次性校验；纯声明源返回 false，交给增量校验器。
 const ReplayTool = struct { begin: usize = 0, end: usize = 0, denied: usize = 0, failed: usize = 0 };
 
 /// 读取本程序写出的 JSONL 审计流，按能力名和工具名汇总。
@@ -1400,16 +1400,13 @@ fn lessText(_: void, x: Text, y: Text) bool {
     return std.mem.lessThan(u8, x, y);
 }
 
-/// 脚本源整体可读时一次性校验；模块源返回 false，交给增量校验器。
+/// 带 effects 首部或尾随表达式的源整体可读时一次性校验；纯声明源返回 false，交给增量校验器。
 fn verifyScript(a: std.mem.Allocator, path: Text, input: Text, diag: *Text) !bool {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
     var detail: Text = "";
     const program = entrypoints.programTree(aa, path, input, &detail) catch |err| {
-        // 模块源的语法错误由增量校验器报告，位置更准。
-        const text = std.mem.trimStart(u8, input, " \t\r\n");
-        if (std.mem.startsWith(u8, text, "(module")) return false;
         diag.* = try a.dupe(u8, detail);
         return err;
     };
